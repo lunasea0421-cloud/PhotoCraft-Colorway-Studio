@@ -1,0 +1,724 @@
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerInspectResult {
+    pub is_layered: bool,
+    pub total_layers: u32,
+    pub group_count: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorwaySpec {
+    pub name: String,
+    pub steps: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefMood {
+    pub avg_s: f64,
+    pub sat_offset: i32,
+    pub light_offset: i32,
+    pub cb_offset: [i32; 3],
+    pub summary: String,
+}
+
+pub struct PhotoCraftMcpClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    req_id: u64,
+}
+
+impl PhotoCraftMcpClient {
+    pub async fn spawn(
+        cli_path: &Path,
+        read_root: &Path,
+        write_root: &Path,
+        active_pid: Option<Arc<Mutex<Option<u32>>>>,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(cli_path);
+        cmd.arg("mcp")
+            .arg("--headless")
+            .arg("--automation-read-root")
+            .arg(read_root)
+            .arg("--automation-write-root")
+            .arg(write_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("PhotoCraft CLI 실행 실패 ({}): {}", cli_path.display(), e))?;
+
+        if let (Some(pid_lock), Some(pid)) = (active_pid, child.id()) {
+            *pid_lock.lock().await = Some(pid);
+        }
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "PhotoCraft MCP stdin 열기 실패".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "PhotoCraft MCP stdout 열기 실패".to_string())?;
+
+        let mut client = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            req_id: 0,
+        };
+
+        client
+            .rpc(
+                "initialize",
+                Some(json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "photocraft-colorway-studio", "version": "1.0"}
+                })),
+                false,
+            )
+            .await?;
+        client
+            .rpc("notifications/initialized", None, true)
+            .await?;
+
+        Ok(client)
+    }
+
+    async fn rpc(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        notify: bool,
+    ) -> Result<Option<Value>, String> {
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "method": method
+        });
+        if let Some(p) = params {
+            msg["params"] = p;
+        }
+        if !notify {
+            self.req_id += 1;
+            msg["id"] = json!(self.req_id);
+        }
+
+        let line = format!("{}\n", msg);
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("MCP 요청 전송 실패: {}", e))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("MCP flush 실패: {}", e))?;
+
+        if notify {
+            return Ok(None);
+        }
+
+        let mut resp_line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut resp_line)
+            .await
+            .map_err(|e| format!("MCP 응답 읽기 실패: {}", e))?;
+        if n == 0 {
+            return Err("PhotoCraft MCP 프로세스가 예기치 않게 종료되었습니다.".to_string());
+        }
+        let val: Value = serde_json::from_str(resp_line.trim())
+            .map_err(|e| format!("MCP JSON 파싱 실패: {}", e))?;
+        Ok(Some(val))
+    }
+
+    pub async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+        let res = self
+            .rpc(
+                "tools/call",
+                Some(json!({ "name": name, "arguments": arguments })),
+                false,
+            )
+            .await?
+            .ok_or_else(|| format!("MCP tool '{}' 응답 없음", name))?;
+
+        if let Some(rpc_err) = res.get("error") {
+            return Err(format!("PhotoCraft '{}' RPC 오류: {}", name, rpc_err));
+        }
+
+        if res
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            let err_txt = res
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("알 수 없는 오류");
+            return Err(format!("PhotoCraft '{}' 오류: {}", name, err_txt));
+        }
+        Ok(res)
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+fn clamp_i32(val: f64, lo: i32, hi: i32) -> i32 {
+    (val.round() as i32).clamp(lo, hi)
+}
+
+fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max - g).abs() <= 1e-6 {
+        (((b - r) / delta) + 2.0) / 6.0
+    } else {
+        (((r - g) / delta) + 4.0) / 6.0
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+fn parse_hex_hsv(hex_str: &str) -> Result<(f64, f64, f64), String> {
+    let s = hex_str.trim().trim_start_matches('#');
+    let expanded = if s.len() == 3 {
+        let chars: Vec<char> = s.chars().collect();
+        format!(
+            "{0}{0}{1}{1}{2}{2}",
+            chars[0], chars[1], chars[2]
+        )
+    } else {
+        s.to_string()
+    };
+    if expanded.len() != 6 {
+        return Err(format!("잘못된 HEX 색상 형식: {}", hex_str));
+    }
+    let r = u8::from_str_radix(&expanded[0..2], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    let g = u8::from_str_radix(&expanded[2..4], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    let b = u8::from_str_radix(&expanded[4..6], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    let (h, sat, v) = rgb_to_hsv(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+    Ok((h * 360.0, sat, v))
+}
+
+fn open_image_unlimited(path: &Path) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| format!("이미지 열기 실패 ({}): {}", path.display(), e))?;
+    reader.no_limits();
+    reader
+        .decode()
+        .map_err(|e| format!("이미지 디코딩 실패 ({}): {}", path.display(), e))
+}
+
+pub fn make_thumbnail_png_bytes_native(path: &Path, max_side: u32) -> Result<Vec<u8>, String> {
+    let img = open_image_unlimited(path)?;
+    let (w, h) = img.dimensions();
+    let resized = if w > max_side || h > max_side {
+        img.resize(max_side, max_side, FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut buf = Cursor::new(Vec::new());
+    resized
+        .write_to(&mut buf, ImageFormat::Png)
+        .map_err(|e| format!("PNG 인코딩 실패: {}", e))?;
+    Ok(buf.into_inner())
+}
+
+pub fn analyze_reference_mood_native(ref_path: &Path) -> Result<RefMood, String> {
+    let img = open_image_unlimited(ref_path)?;
+    let small = img.resize(256, 256, FilterType::Triangle).to_rgb8();
+    let pixels = small.pixels();
+    let mut count = 0usize;
+    let (mut s_sum, mut v_sum, mut r_sum, mut g_sum, mut b_sum) = (0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for p in pixels {
+        let rf = p[0] as f64 / 255.0;
+        let gf = p[1] as f64 / 255.0;
+        let bf = p[2] as f64 / 255.0;
+        let (_, s, v) = rgb_to_hsv(rf, gf, bf);
+        s_sum += s;
+        v_sum += v;
+        r_sum += rf;
+        g_sum += gf;
+        b_sum += bf;
+        count += 1;
+    }
+
+    if count == 0 {
+        return Ok(RefMood {
+            avg_s: 0.42,
+            sat_offset: 0,
+            light_offset: 0,
+            cb_offset: [0, 0, 0],
+            summary: "분석 불가".into(),
+        });
+    }
+
+    let c = count as f64;
+    let avg_s = s_sum / c;
+    let avg_v = v_sum / c;
+    let avg_r = r_sum / c;
+    let avg_g = g_sum / c;
+    let avg_b = b_sum / c;
+    let mean_rgb = (avg_r + avg_g + avg_b) / 3.0;
+
+    let sat_offset = clamp_i32((avg_s - 0.42) * 55.0, -24, 24);
+    let light_offset = clamp_i32((avg_v - 0.58) * 28.0, -14, 14);
+    let cb_r = clamp_i32((avg_r - mean_rgb) * 45.0, -14, 14);
+    let cb_g = clamp_i32((avg_g - mean_rgb) * 45.0, -14, 14);
+    let cb_b = clamp_i32((avg_b - mean_rgb) * 45.0, -14, 14);
+
+    let summary = format!(
+        "S={:.2}(채도보정 {:+}), V={:.2}(명도보정 {:+}), 색온도RGB=[{:+},{:+},{:+}]",
+        avg_s, sat_offset, avg_v, light_offset, cb_r, cb_g, cb_b
+    );
+
+    Ok(RefMood {
+        avg_s,
+        sat_offset,
+        light_offset,
+        cb_offset: [cb_r, cb_g, cb_b],
+        summary,
+    })
+}
+
+pub fn analyze_original_dominant_hsv_native(input_path: &Path) -> (f64, f64, f64) {
+    let Ok(img) = open_image_unlimited(input_path) else {
+        return (0.0, 0.4, 0.55);
+    };
+    let small = img.resize(256, 256, FilterType::Triangle).to_rgb8();
+
+    let (mut sin_sum, mut cos_sum, mut w_sum, mut s_wsum, mut v_wsum) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in small.pixels() {
+        let rf = p[0] as f64 / 255.0;
+        let gf = p[1] as f64 / 255.0;
+        let bf = p[2] as f64 / 255.0;
+        let (h, s, v) = rgb_to_hsv(rf, gf, bf);
+        if s >= 0.14 && (0.08..=0.96).contains(&v) {
+            let w = s * s * (0.4 + 0.6 * v);
+            let rad = h * std::f64::consts::TAU;
+            sin_sum += rad.sin() * w;
+            cos_sum += rad.cos() * w;
+            s_wsum += s * w;
+            v_wsum += v * w;
+            w_sum += w;
+        }
+    }
+
+    if w_sum <= 1e-6 {
+        return (0.0, 0.25, 0.55);
+    }
+
+    let dom_h = sin_sum.atan2(cos_sum).to_degrees().rem_euclid(360.0);
+    (dom_h, s_wsum / w_sum, v_wsum / w_sum)
+}
+
+pub fn build_colorways_from_targets(
+    hex_list: &[String],
+    orig_hsv: (f64, f64, f64),
+    profile_sat_bias: i32,
+) -> Result<Vec<ColorwaySpec>, String> {
+    let (orig_h, orig_s, orig_v) = orig_hsv;
+    let mut colorways = Vec::new();
+
+    for hex_str in hex_list {
+        let (t_h, t_s, t_v) = parse_hex_hsv(hex_str)?;
+        let mut dh = (t_h - orig_h + 180.0).rem_euclid(360.0) - 180.0;
+        if dh < -180.0 {
+            dh += 360.0;
+        }
+        let hue_shift = clamp_i32(dh, -180, 180);
+
+        let sat_delta = if t_s < 0.12 {
+            clamp_i32(-72.0 + (t_s * 120.0), -82, -55)
+        } else {
+            clamp_i32((t_s - orig_s) * 48.0 + profile_sat_bias as f64, -38, 36)
+        };
+        let light_delta = clamp_i32((t_v - orig_v) * 26.0, -18, 16);
+
+        let s_clean = hex_str.trim().trim_start_matches('#');
+        let exp = if s_clean.len() == 3 {
+            let cs: Vec<char> = s_clean.chars().collect();
+            format!("{0}{0}{1}{1}{2}{2}", cs[0], cs[1], cs[2])
+        } else {
+            s_clean.to_string()
+        };
+        let tr = u8::from_str_radix(&exp[0..2], 16).unwrap_or(128) as f64 / 255.0;
+        let tg = u8::from_str_radix(&exp[2..4], 16).unwrap_or(128) as f64 / 255.0;
+        let tb = u8::from_str_radix(&exp[4..6], 16).unwrap_or(128) as f64 / 255.0;
+        let mean_t = (tr + tg + tb) / 3.0;
+        let scale = if t_s < 0.12 { 10.0 } else { 32.0 };
+        let cb_r = clamp_i32((tr - mean_t) * scale, -22, 22);
+        let cb_g = clamp_i32((tg - mean_t) * scale, -22, 22);
+        let cb_b = clamp_i32((tb - mean_t) * scale, -22, 22);
+
+        let steps = vec![
+            json!({
+                "id": "image.adjustments.hueSaturation",
+                "params": {
+                    "hue": hue_shift,
+                    "saturation": sat_delta,
+                    "lightness": light_delta
+                }
+            }),
+            json!({
+                "id": "image.adjustments.colorBalance",
+                "params": {
+                    "shadows": [clamp_i32(cb_r as f64 * 0.75, -18, 18), clamp_i32(cb_g as f64 * 0.75, -18, 18), clamp_i32(cb_b as f64 * 0.75, -18, 18)],
+                    "midtones": [cb_r, cb_g, cb_b],
+                    "highlights": [clamp_i32(cb_r as f64 * 0.45, -12, 12), clamp_i32(cb_g as f64 * 0.45, -12, 12), clamp_i32(cb_b as f64 * 0.45, -12, 12)],
+                    "preserveLuminosity": true
+                }
+            }),
+        ];
+
+        colorways.push(ColorwaySpec {
+            name: format!("Target {}", hex_str.to_uppercase()),
+            steps,
+        });
+    }
+
+    Ok(colorways)
+}
+
+pub fn expand_colorways(base: &[ColorwaySpec], target_count: usize) -> Vec<ColorwaySpec> {
+    if base.is_empty() || base.len() >= target_count {
+        return base.iter().take(target_count).cloned().collect();
+    }
+
+    let extra_palette: [(&str, i32, [i32; 3]); 4] = [
+        ("Turquoise & Mint", 172, [-14, 10, 12]),
+        ("Coral Pink & Blush", -38, [14, -8, 8]),
+        ("Chartreuse & Pistachio", 78, [-4, 14, -14]),
+        ("Cobalt & Periwinkle", -112, [-10, -4, 20]),
+    ];
+
+    let mut sats = Vec::new();
+    let mut lights = Vec::new();
+    for cw in base {
+        for st in &cw.steps {
+            if st.get("id").and_then(|v| v.as_str()) == Some("image.adjustments.hueSaturation") {
+                if let Some(p) = st.get("params") {
+                    if let Some(s) = p.get("saturation").and_then(|v| v.as_i64()) {
+                        sats.push(s as i32);
+                    }
+                    if let Some(l) = p.get("lightness").and_then(|v| v.as_i64()) {
+                        lights.push(l as i32);
+                    }
+                }
+            }
+        }
+    }
+
+    let avg_sat = if sats.is_empty() {
+        0
+    } else {
+        (sats.iter().sum::<i32>() as f64 / sats.len() as f64).round() as i32
+    };
+    let avg_light = if lights.is_empty() {
+        0
+    } else {
+        (lights.iter().sum::<i32>() as f64 / lights.len() as f64).round() as i32
+    };
+
+    let mut result = base.to_vec();
+    let mut idx = 0usize;
+    while result.len() < target_count {
+        let (name, base_hue, cb) = extra_palette[idx % extra_palette.len()];
+        let shift_extra = ((idx / extra_palette.len()) as i32) * 28;
+        let hue = ((base_hue + shift_extra + 180).rem_euclid(360)) - 180;
+        result.push(ColorwaySpec {
+            name: name.to_string(),
+            steps: vec![
+                json!({
+                    "id": "image.adjustments.hueSaturation",
+                    "params": {"hue": hue, "saturation": avg_sat, "lightness": avg_light}
+                }),
+                json!({
+                    "id": "image.adjustments.colorBalance",
+                    "params": {
+                        "shadows": [clamp_i32(cb[0] as f64 * 0.8, -22, 22), clamp_i32(cb[1] as f64 * 0.8, -22, 22), clamp_i32(cb[2] as f64 * 0.8, -22, 22)],
+                        "midtones": cb,
+                        "highlights": [clamp_i32(cb[0] as f64 * 0.5, -14, 14), clamp_i32(cb[1] as f64 * 0.5, -14, 14), clamp_i32(cb[2] as f64 * 0.5, -14, 14)],
+                        "preserveLuminosity": true
+                    }
+                }),
+            ],
+        });
+        idx += 1;
+    }
+
+    result
+}
+
+pub fn apply_reference_mood(colorways: &mut [ColorwaySpec], ref_mood: &RefMood) {
+    for cw in colorways.iter_mut() {
+        for step in cw.steps.iter_mut() {
+            let sid = step.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if sid == "image.adjustments.hueSaturation" {
+                if let Some(params) = step.get_mut("params").and_then(|v| v.as_object_mut()) {
+                    if params.contains_key("hue") {
+                        let cur_s = params.get("saturation").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let cur_l = params.get("lightness").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        params.insert("saturation".into(), json!(clamp_i32((cur_s + ref_mood.sat_offset) as f64, -45, 45)));
+                        params.insert("lightness".into(), json!(clamp_i32((cur_l + ref_mood.light_offset) as f64, -22, 22)));
+                    }
+                }
+            } else if sid == "image.adjustments.colorBalance" {
+                if let Some(params) = step.get_mut("params").and_then(|v| v.as_object_mut()) {
+                    for (zone, weight) in [("shadows", 0.7), ("midtones", 1.0), ("highlights", 0.6)] {
+                        if let Some(arr) = params.get(zone).and_then(|v| v.as_array()) {
+                            if arr.len() == 3 {
+                                let new_arr: Vec<Value> = (0..3)
+                                    .map(|i| {
+                                        let cur = arr[i].as_i64().unwrap_or(0) as f64;
+                                        json!(clamp_i32(cur + ref_mood.cb_offset[i] as f64 * weight, -35, 35))
+                                    })
+                                    .collect();
+                                params.insert(zone.into(), Value::Array(new_arr));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_preserve_light_ground(colorways: &mut [ColorwaySpec]) {
+    for cw in colorways.iter_mut() {
+        for step in cw.steps.iter_mut() {
+            let sid = step.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if sid == "image.adjustments.hueSaturation" {
+                if let Some(params) = step.get_mut("params").and_then(|v| v.as_object_mut()) {
+                    let cur_l = params.get("lightness").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if cur_l < 0 {
+                        params.insert("lightness".into(), json!(0));
+                    }
+                }
+            } else if sid == "image.adjustments.colorBalance" {
+                if let Some(params) = step.get_mut("params").and_then(|v| v.as_object_mut()) {
+                    params.insert("highlights".into(), json!([0, 0, 0]));
+                    params.insert("preserveLuminosity".into(), json!(true));
+                }
+            }
+        }
+    }
+}
+
+pub fn to_adjustment_layer_steps(steps: &[Value]) -> Vec<Value> {
+    steps
+        .iter()
+        .map(|st| {
+            let sid = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let params = st.get("params").cloned().unwrap_or_else(|| json!({}));
+            if let Some(adj_name) = sid.strip_prefix("image.adjustments.") {
+                json!({
+                    "id": format!("layer.newAdjustmentLayer.{}", adj_name),
+                    "params": params
+                })
+            } else {
+                st.clone()
+            }
+        })
+        .collect()
+}
+
+fn count_layers_recursive(layers: &[Value]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut groups = 0u32;
+    for lyr in layers {
+        total += 1;
+        if lyr.get("kind").and_then(|v| v.as_str()) == Some("Group") {
+            groups += 1;
+        }
+        if let Some(children) = lyr.get("children").and_then(|v| v.as_array()) {
+            if !children.is_empty() {
+                let (ct, cg) = count_layers_recursive(children);
+                total += ct;
+                groups += cg;
+            }
+        }
+    }
+    (total, groups)
+}
+
+pub async fn inspect_layers_native(
+    cli_path: &Path,
+    input_path: &Path,
+) -> Result<LayerInspectResult, String> {
+    let parent = input_path
+        .parent()
+        .ok_or_else(|| "입력 파일의 상위 폴더를 찾을 수 없습니다.".to_string())?;
+    let fname = input_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "유효하지 않은 파일명입니다.".to_string())?;
+
+    let mut client = PhotoCraftMcpClient::spawn(cli_path, parent, parent, None).await?;
+    let res = async {
+        client
+            .call_tool("doc_open", json!({ "path": fname, "approve_high_memory": true }))
+            .await?;
+        let insp = client.call_tool("doc_inspect", json!({})).await?;
+        let _ = client.call_tool("doc_close", json!({ "force": true })).await;
+        Ok::<Value, String>(insp)
+    }
+    .await;
+    client.close().await;
+
+    let insp = res?;
+    let txt = insp
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "doc_inspect 결과가 비어 있습니다.".to_string())?;
+    let doc_info: Value =
+        serde_json::from_str(txt).map_err(|e| format!("doc_inspect 파싱 실패: {}", e))?;
+    let layers = doc_info
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let (total, groups) = count_layers_recursive(&layers);
+    let is_layered = layers.len() != 1
+        || (layers.len() == 1
+            && layers[0].get("kind").and_then(|v| v.as_str()) != Some("Pixel"))
+        || (layers.len() == 1
+            && layers[0]
+                .get("children")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false));
+
+    let summary = if is_layered {
+        if groups > 0 {
+            format!("레이어 {}개 (그룹 {}개 포함)", total, groups)
+        } else {
+            format!("레이어 {}개", total)
+        }
+    } else {
+        "단일 레이어".to_string()
+    };
+
+    Ok(LayerInspectResult {
+        is_layered,
+        total_layers: total,
+        group_count: groups,
+        summary,
+    })
+}
+
+pub fn build_contact_sheet_native(
+    original_path: Option<&Path>,
+    output_dir: &Path,
+    prefix: &str,
+    out_sheet_path: &Path,
+) -> Result<PathBuf, String> {
+    let mut items: Vec<PathBuf> = Vec::new();
+    if let Some(orig) = original_path {
+        if orig.exists() {
+            items.push(orig.to_path_buf());
+        }
+    }
+
+    let pref_lower = prefix.trim().to_lowercase();
+    if let Ok(rd) = std::fs::read_dir(output_dir) {
+        let mut matched: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                if !p.is_file() {
+                    return false;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
+                    return false;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                name.starts_with(&pref_lower) && !name.contains("_contact_sheet")
+            })
+            .collect();
+        matched.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        items.extend(matched);
+    }
+
+    if items.is_empty() {
+        return Err(format!("비교 시트에 포함할 파일이 없습니다: {}", prefix));
+    }
+
+    let mut thumbs: Vec<RgbImage> = Vec::new();
+    for p in &items {
+        let img = open_image_unlimited(p)?;
+        let resized = img.resize(640, 420, FilterType::Triangle).to_rgb8();
+        thumbs.push(resized);
+    }
+
+    let cols: u32 = if thumbs.len() <= 4 { 2 } else { 3 };
+    let max_w = thumbs.iter().map(|im| im.width()).max().unwrap_or(320);
+    let max_h = thumbs.iter().map(|im| im.height()).max().unwrap_or(240);
+    let pad = 24u32;
+    let cell_w = max_w + pad;
+    let cell_h = max_h + pad;
+    let rows = (thumbs.len() as u32 + cols - 1) / cols;
+
+    let mut sheet = RgbImage::from_pixel(
+        cols * cell_w + pad,
+        rows * cell_h + pad,
+        Rgb([255, 255, 255]),
+    );
+
+    for (idx, thumb) in thumbs.iter().enumerate() {
+        let r = (idx as u32) / cols;
+        let c = (idx as u32) % cols;
+        let x = pad + c * cell_w + (max_w - thumb.width()) / 2;
+        let y = pad + r * cell_h + (max_h - thumb.height()) / 2;
+        let _ = sheet.copy_from(thumb, x, y);
+    }
+
+    if let Some(parent) = out_sheet_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    sheet
+        .save_with_format(out_sheet_path, ImageFormat::Png)
+        .map_err(|e| format!("비교 시트 저장 실패: {}", e))?;
+
+    Ok(out_sheet_path.to_path_buf())
+}

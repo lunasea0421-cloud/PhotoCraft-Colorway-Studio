@@ -1,0 +1,231 @@
+{
+  "version": "1.1",
+  "description": "우리회사 텍스타일 컬러웨이 4대 하우스 무드 및 국가·업체별 PhotoCraft MCP 프리셋 (빨·주·노·초·파·보 6대 특색 색상군 기반)",
+  "profiles": {
+    "vivid-floral": {
+      "label": "화려한 고채도 상업 6색 (TP-3653 / 원보다 스타일)",
+      "recommended_markets": ["중동", "동남아", "남미"],
+      "colorways": [
+        {
+          "name": "Crimson Red & Rose",
+          "mood": "선명한 크림슨 레드·푸시아 로즈 + 소프트 핑크 하이라이트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -18, "saturation": 16, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [18, -10, 2], "midtones": [20, -10, 2], "highlights": [10, -4, 2], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Coral Orange & Peach",
+          "mood": "화사한 코랄 오렌지 + 소프트 피치 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 20, "saturation": 18, "lightness": 1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [18, 2, -16], "midtones": [20, 2, -18], "highlights": [10, 2, -10], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Amber Gold & Lemon Cream",
+          "mood": "화려한 앰버 골드·선플라워 옐로우 + 버터 크림 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 50, "saturation": 14, "lightness": 3}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, 8, -20], "midtones": [12, 10, -24], "highlights": [8, 8, -14], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Fresh Lime & Emerald Green",
+          "mood": "싱그러운 라임·에메랄드 그린 + 민트 크림 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 108, "saturation": 12, "lightness": 1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-12, 16, -12], "midtones": [-12, 18, -14], "highlights": [-4, 10, -8], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Royal Blue & Aqua Sky",
+          "mood": "시원한 로열·코발트 블루 + 아쿠아 스카이 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -145, "saturation": 16, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-18, 4, 22], "midtones": [-16, 4, 22], "highlights": [-8, 2, 12], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Vivid Violet & Orchid",
+          "mood": "선명한 바이올렛·오키드 퍼플 + 라벤더 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -74, "saturation": 16, "lightness": 1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, -16, 20], "midtones": [10, -16, 22], "highlights": [6, -6, 12], "preserveLuminosity": true}}
+          ]
+        }
+      ]
+    },
+    "modern-muted": {
+      "label": "모던 톤다운·딥 6색 (12218 스타일)",
+      "recommended_markets": ["유럽", "일본", "국내"],
+      "colorways": [
+        {
+          "name": "Dusty Rose & Burgundy",
+          "mood": "세련된 더스티 로즈·버건디 레드 + 웜 블러쉬",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -16, "saturation": -18, "lightness": -1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [14, -8, 0], "midtones": [16, -8, 0], "highlights": [8, -2, 0], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Terracotta & Copper",
+          "mood": "코퍼 브라운·테라코타 오렌지 + 누드 베이지",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 20, "saturation": -20, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [14, -2, -14], "midtones": [14, 0, -16], "highlights": [8, 2, -8], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Antique Gold & Champagne",
+          "mood": "앤틱 골드·머스타드 옐로우 + 샴페인 골드",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 48, "saturation": -16, "lightness": 2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [8, 4, -18], "midtones": [10, 6, -20], "highlights": [6, 4, -12], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Moss Olive & Sage",
+          "mood": "모스·올리브 그린 + 세이지 아이보리",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 106, "saturation": -24, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-10, 12, -10], "midtones": [-8, 14, -12], "highlights": [-2, 6, -6], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Slate Navy & Deep Teal",
+          "mood": "슬레이트 네이비·딥 틸 블루 + 아쿠아 미스트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -152, "saturation": -20, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-16, 4, 18], "midtones": [-14, 4, 16], "highlights": [-6, 2, 10], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Deep Plum & Mauve",
+          "mood": "딥 플럼·모브 퍼플 + 라벤더 미스트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -68, "saturation": -20, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [8, -12, 16], "midtones": [8, -12, 16], "highlights": [4, -4, 8], "preserveLuminosity": true}}
+          ]
+        }
+      ]
+    },
+    "border-dual-tone": {
+      "label": "보더·이중 보색 포인트 & 다크 그라운드 6색 (양보다 스타일)",
+      "recommended_markets": ["유럽", "북미", "중동"],
+      "colorways": [
+        {
+          "name": "Crimson Red & Rose Pink",
+          "mood": "딥 크림슨 레드 + 소프트 로즈 핑크 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -12, "saturation": 10, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [18, -8, 0], "midtones": [20, -8, 0], "highlights": [10, -2, 2], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Burnt Terracotta & Caramel",
+          "mood": "번트 테라코타 오렌지 + 진한 캐러멜/브라운 다크 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 22, "saturation": -4, "lightness": -10}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [16, 0, -18], "midtones": [18, 0, -20], "highlights": [10, -2, -14], "preserveLuminosity": false}}
+          ]
+        },
+        {
+          "name": "Warm Mustard & Gold",
+          "mood": "웜 머스타드 골드 + 피치 아이보리 바탕",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 48, "saturation": -4, "lightness": 2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, 4, -16], "midtones": [12, 6, -18], "highlights": [6, 4, -10], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Emerald Teal & Coral",
+          "mood": "에메랄드 틸 그린 + 코랄 피치 포인트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 142, "saturation": 4, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-18, 14, 6], "midtones": [-14, 12, 4], "highlights": [6, 4, -4], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Deep Navy & Cobalt",
+          "mood": "딥 네이비·코발트 블루 + 웜 코랄 포인트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -144, "saturation": 6, "lightness": -4}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-16, -2, 22], "midtones": [-12, 0, 18], "highlights": [6, 0, -4], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Magenta Purple & Mint",
+          "mood": "비비드 마젠타 퍼플 + 민트 아이보리 포인트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -66, "saturation": 8, "lightness": 0}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, -14, 18], "midtones": [10, -12, 16], "highlights": [-2, 6, 4], "preserveLuminosity": true}}
+          ]
+        }
+      ]
+    },
+    "natural-earth": {
+      "label": "내추럴 어스톤·보태니컬 6색 (R2003001-1 스타일)",
+      "recommended_markets": ["북미", "일본", "국내"],
+      "colorways": [
+        {
+          "name": "Burgundy Wine & Rosehip",
+          "mood": "버건디·와인 레드 + 로즈힙 + 웜 아이보리",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -18, "saturation": -14, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [16, -8, -2], "midtones": [18, -8, -4], "highlights": [8, -2, -2], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Rust Terracotta & Cinnamon",
+          "mood": "러스트 테라코타 오렌지 + 시나몬 브라운 + 웜 샌드",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 22, "saturation": -14, "lightness": -1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [16, 0, -16], "midtones": [18, 0, -18], "highlights": [8, 2, -10], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Ochre Mustard & Honey",
+          "mood": "오커 머스타드 옐로우 + 허니 골드 + 크림",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 52, "saturation": -12, "lightness": 1}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, 6, -18], "midtones": [12, 8, -22], "highlights": [6, 6, -12], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Forest Olive & Moss Green",
+          "mood": "포레스트 올리브·모스 그린 + 세이지 리프",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": 110, "saturation": -18, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-12, 14, -12], "midtones": [-12, 16, -14], "highlights": [-4, 8, -8], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Deep Indigo & Slate Blue",
+          "mood": "딥 인디고·데님 블루 + 슬레이트 미스트",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -142, "saturation": -16, "lightness": -3}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [-16, 2, 20], "midtones": [-14, 2, 20], "highlights": [-6, 2, 10], "preserveLuminosity": true}}
+          ]
+        },
+        {
+          "name": "Plum Fig & Aubergine",
+          "mood": "플럼 피그·어스 바이올렛 + 더스티 라벤더",
+          "steps": [
+            {"id": "image.adjustments.hueSaturation", "params": {"hue": -68, "saturation": -16, "lightness": -2}},
+            {"id": "image.adjustments.colorBalance", "params": {"shadows": [10, -12, 16], "midtones": [10, -12, 18], "highlights": [4, -4, 8], "preserveLuminosity": true}}
+          ]
+        }
+      ]
+    }
+  },
+  "markets": {
+    "유럽": {"default_profile": "modern-muted", "alt_profile": "border-dual-tone"},
+    "일본": {"default_profile": "modern-muted", "alt_profile": "natural-earth"},
+    "중동": {"default_profile": "vivid-floral", "alt_profile": "border-dual-tone"},
+    "동남아": {"default_profile": "vivid-floral", "alt_profile": "border-dual-tone"},
+    "북미": {"default_profile": "natural-earth", "alt_profile": "border-dual-tone"},
+    "국내": {"default_profile": "modern-muted", "alt_profile": "natural-earth"}
+  },
+  "buyers": {}
+}

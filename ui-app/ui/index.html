@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PhotoCraft Colorway Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <h1>PhotoCraft Colorway Studio</h1>
+          <span class="subtitle" id="workspacePath">워크스페이스 불러오는 중...</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button class="status-pill clickable" id="btnCheckUpdate" type="button" title="버전 확인 및 업데이트 체크">
+          <span id="appVersionText">v0.1.0</span>
+        </button>
+        <button class="status-pill clickable" id="pcStatusPill" type="button" title="PhotoCraft CLI 연결 상태 (클릭해 설정)">
+          <span class="dot"></span>
+          <span id="pcStatusText">PhotoCraft 확인 중...</span>
+        </button>
+        <button class="status-pill clickable" id="agyStatusPill" type="button" title="Antigravity CLI 상태 (클릭해 AI 모드 설정)">
+          <span class="dot"></span>
+          <span id="agyStatusText">agy 확인 중...</span>
+        </button>
+        <button class="btn btn-ghost" id="btnOpenOutput" type="button">Output 폴더 열기</button>
+      </div>
+    </header>
+
+    <!-- Auto-update Banner (Hidden by default) -->
+    <div class="update-banner hidden" id="updateBanner">
+      <div class="update-banner-text">
+        <span class="update-dot"></span>
+        <span id="updateBannerMsg">새 버전이 출시되었습니다.</span>
+      </div>
+      <div class="update-banner-actions">
+        <button class="btn btn-primary btn-sm" id="btnOpenUpdateModal" type="button">업데이트 확인</button>
+        <button class="btn btn-ghost btn-sm" id="btnDismissUpdateBanner" type="button">닫기</button>
+      </div>
+    </div>
+
+    <!-- Main 2-column Body -->
+    <main class="main-grid">
+      <!-- Left Panel: Job Controls -->
+      <aside class="panel control-panel">
+        <!-- Saved User Presets Bar -->
+        <section class="form-section preset-bar-section">
+          <div class="section-head">
+            <label for="userPresetSelect">★ 내 설정 프리셋</label>
+            <div class="head-actions">
+              <button class="btn-link" id="btnSaveUserPreset" type="button">현재 설정 저장</button>
+              <button class="btn-link hidden" id="btnDeleteUserPreset" type="button">삭제</button>
+            </div>
+          </div>
+          <select id="userPresetSelect" class="control">
+            <option value="">-- 저장된 프리셋 불러오기 --</option>
+          </select>
+        </section>
+
+        <section class="form-section">
+          <div class="section-head">
+            <label for="inputSelect">1. 원본 원단 파일</label>
+            <div class="head-actions">
+              <button class="btn-link hidden" id="btnClearInput" type="button">선택 해제</button>
+              <button class="btn-link" id="btnRefreshInputs" type="button">Input/ 새로고침</button>
+            </div>
+          </div>
+          <div class="input-picker-row">
+            <select id="inputSelect" class="control"></select>
+            <button class="btn btn-ghost btn-sm btn-browse" id="btnBrowseInput" type="button">찾아보기...</button>
+          </div>
+          <div class="preview-box" id="originalPreviewBox">
+            <span class="placeholder">원본 파일을 선택하거나 클릭해 찾아보세요.</span>
+          </div>
+          <div class="file-meta" id="originalFileMeta"></div>
+
+          <!-- Conditional Layer Mode (only shown when multi-layer/group file is selected) -->
+          <div class="layer-mode-box hidden" id="layerModeBox">
+            <div class="layer-mode-head">
+              <span class="layer-badge" id="layerSummaryBadge">레이어 감지됨</span>
+              <span class="layer-hint">처리 방식 선택</span>
+            </div>
+            <div class="segmented segmented-sm" id="layerModeToggle">
+              <button type="button" class="seg-btn active" data-layer-mode="keep">레이어 유지 (조정 레이어)</button>
+              <button type="button" class="seg-btn" data-layer-mode="flatten">레이어 병합 (단일 TIFF)</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section" id="refSection">
+          <div class="section-head">
+            <label>2. 레퍼런스 무드 이미지 (선택) <span class="mutex-badge hidden" id="refMutexBadge">비활성</span></label>
+            <div class="head-actions">
+              <button class="btn-link" id="btnPasteRef" type="button">클립보드 붙여넣기</button>
+              <button class="btn-link hidden" id="btnClearRef" type="button">제거</button>
+            </div>
+          </div>
+          <div class="dropzone" id="refDropzone" tabindex="0">
+            <input type="file" id="refFileInput" accept="image/*" hidden />
+            <span id="refPlaceholder">레퍼런스 이미지를 드래그, 클릭 또는 Ctrl+V로 붙여넣기</span>
+            <img id="refPreviewImg" class="hidden" alt="Reference Preview" />
+          </div>
+        </section>
+
+        <section class="form-section" id="paletteSection">
+          <div class="section-head">
+            <label>3. 주 색상 팔레트 (선택) <span class="mutex-badge hidden" id="paletteMutexBadge">비활성</span></label>
+            <div class="head-actions">
+              <button class="btn-link" id="btnAddColor" type="button">+ 색상 피커 열기</button>
+              <button class="btn-link hidden" id="btnClearColors" type="button">전체 지우기</button>
+            </div>
+          </div>
+          <div class="palette-box" id="targetColorList">
+            <span class="placeholder">주 색상을 선택하면 선택한 개수만큼 컬러웨이가 생성됩니다.</span>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <label>4. 실행 모드</label>
+          <div class="segmented" id="modeToggle">
+            <button type="button" class="seg-btn active" data-mode="ai">AI 에이전트 (agy)</button>
+            <button type="button" class="seg-btn" data-mode="preset">빠른 프리셋 (직접)</button>
+          </div>
+        </section>
+
+        <section class="form-section two-col" id="moodSection">
+          <div>
+            <label for="marketSelect">수출 시장 <span class="mutex-badge hidden" id="moodMutexBadge">비활성</span></label>
+            <select id="marketSelect" class="control">
+              <option value="">지정 안 함</option>
+            </select>
+          </div>
+          <div>
+            <label for="profileSelect">하우스 무드 프로파일</label>
+            <select id="profileSelect" class="control">
+              <option value="auto" id="profileAutoOption">자동 선택 (AI 판단)</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="form-section two-col">
+          <div>
+            <label for="prefixInput">출력 파일 접두사</label>
+            <input id="prefixInput" class="control" type="text" placeholder="예: R2106004" />
+          </div>
+          <div>
+            <label for="countInput">생성 수량 (종) <span class="count-lock-badge hidden" id="countLockBadge">색상 연동</span></label>
+            <input id="countInput" class="control" type="number" min="1" max="10" value="5" />
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="section-head">
+            <label>출력 폴더</label>
+            <button class="btn-link hidden" id="btnResetOutputDir" type="button">기본 Output/ 복원</button>
+          </div>
+          <div class="input-picker-row">
+            <input id="outputDirDisplay" class="control" type="text" readonly value="Output/ (기본 폴더)" />
+            <button class="btn btn-ghost btn-sm btn-browse" id="btnBrowseOutputDir" type="button">변경...</button>
+          </div>
+        </section>
+
+        <section class="form-section options-stack">
+          <label class="checkbox-inline option-check" title="흰색/아이보리 등 밝은 바탕의 명도 감소 및 하이라이트 색 번짐을 억제합니다.">
+            <input type="checkbox" id="chkPreserveLightGround" />
+            <span>밝은 바탕(화이트/아이보리) 유지</span>
+          </label>
+          <label class="checkbox-inline option-check" title="새로 생성하기 전에 출력 폴더의 같은 코드 cw-*.tif 파일을 먼저 정리합니다.">
+            <input type="checkbox" id="chkCleanExisting" />
+            <span>생성 전 같은 코드 기존 cw 파일 정리</span>
+          </label>
+        </section>
+
+        <section class="form-section" id="aiOptionsSection">
+          <label for="modelSelect">AI 모델 (agy --model)</label>
+          <select id="modelSelect" class="control"></select>
+
+          <label for="extraPrompt" style="margin-top: 10px;">추가 요청사항 (자연어)</label>
+          <textarea id="extraPrompt" class="control" rows="3" placeholder="예: 바탕 크림톤은 유지하고, cw-4는 딥 네이비 계열로 뽑아주세요."></textarea>
+        </section>
+
+        <div class="action-bar">
+          <button id="btnStart" class="btn btn-primary" type="button">▶ 컬러웨이 생성 시작</button>
+          <button id="btnCancel" class="btn btn-danger hidden" type="button">■ 작업 중단</button>
+        </div>
+      </aside>
+
+      <!-- Right Area: Gallery + Live Log -->
+      <section class="right-column">
+        <!-- Gallery Panel -->
+        <div class="panel gallery-panel">
+          <div class="panel-header">
+            <div>
+              <h2>컬러웨이 결과 갤러리</h2>
+              <span class="muted" id="gallerySummary">Output 폴더의 생성 결과를 표시합니다.</span>
+            </div>
+            <div class="gallery-actions">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="chkFilterPrefix" checked />
+                <span>현재 코드만 보기</span>
+              </label>
+              <button class="btn btn-ghost btn-sm" id="btnContactSheet" type="button" title="원본과 컬러웨이를 한 장의 비교 시트 PNG로 저장">비교 시트 PNG</button>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshOutputs" type="button">새로고침</button>
+            </div>
+          </div>
+
+          <div class="gallery-grid" id="galleryGrid">
+            <div class="empty-state">표시할 컬러웨이 결과 파일이 없습니다.</div>
+          </div>
+        </div>
+
+        <!-- Bottom Log & Timeline Panel -->
+        <div class="panel log-panel">
+          <div class="panel-header compact">
+            <div class="timeline" id="stageTimeline">
+              <span class="step" data-stage="init">1. 세션 시작</span>
+              <span class="sep">→</span>
+              <span class="step" data-stage="analyzing">2. 원본 분석</span>
+              <span class="sep">→</span>
+              <span class="step" data-stage="generating">3. 컬러웨이 생성</span>
+              <span class="sep">→</span>
+              <span class="step" data-stage="done">4. 완료</span>
+            </div>
+            <div class="log-controls">
+              <span class="progress-text hidden" id="progressText">0 / 0</span>
+              <span class="conv-badge hidden" id="convBadge"></span>
+              <button class="btn-link" id="btnClearLog" type="button">로그 지우기</button>
+            </div>
+          </div>
+          <div class="progress-track hidden" id="progressTrack">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+          <pre class="log-output" id="logOutput">대기 중... 원본 파일을 선택하고 [컬러웨이 생성 시작]을 눌러주세요.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div class="modal hidden" id="lightboxModal">
+    <div class="modal-backdrop" id="lightboxBackdrop"></div>
+    <div class="modal-content lightbox-content">
+      <div class="modal-head">
+        <div class="lightbox-title-wrap">
+          <h3 id="lightboxTitle">미리보기</h3>
+          <span class="muted" id="lightboxCounter"></span>
+          <span class="orig-compare-badge hidden" id="lightboxOrigBadge">원본 보기 중</span>
+        </div>
+        <div class="cp-head-right">
+          <button class="btn btn-ghost btn-sm hidden" id="btnCompareOriginal" type="button" title="누르고 있거나 Space 키를 누르면 원본과 비교">원본 비교 (Space)</button>
+          <button class="btn btn-ghost btn-sm" id="btnCloseLightbox" type="button">닫기 (ESC)</button>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <button class="lightbox-nav prev hidden" id="btnLightboxPrev" type="button" title="이전 이미지 (←)">&#8249;</button>
+        <img id="lightboxImg" alt="Full Preview" />
+        <button class="lightbox-nav next hidden" id="btnLightboxNext" type="button" title="다음 이미지 (→)">&#8250;</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Targeted Refinement Modal -->
+  <div class="modal hidden" id="refineModal">
+    <div class="modal-backdrop" id="refineBackdrop"></div>
+    <div class="modal-content refine-content">
+      <div class="modal-head">
+        <h3 id="refineTitle">컬러웨이 부분 수정 요청</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseRefine" type="button">닫기</button>
+      </div>
+      <div class="refine-body">
+        <p class="muted" id="refineDesc"></p>
+        <textarea id="refinePrompt" class="control" rows="4" placeholder="예: 전체 채도를 15% 낮추고 바탕을 조금 더 따뜻한 아이보리 톤으로 조정해 주세요."></textarea>
+        <div class="refine-actions">
+          <button class="btn btn-ghost" id="btnCancelRefine" type="button">취소</button>
+          <button class="btn btn-primary" id="btnSubmitRefine" type="button">수정 실행 (agy)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Save User Preset Modal -->
+  <div class="modal hidden" id="savePresetModal">
+    <div class="modal-backdrop" id="savePresetBackdrop"></div>
+    <div class="modal-content preset-modal-content">
+      <div class="modal-head">
+        <h3>현재 작업 설정 저장</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseSavePreset" type="button">닫기</button>
+      </div>
+      <div class="refine-body">
+        <p class="muted">실행 모드, 수출 시장, 하우스 무드, 주 색상 팔레트, 레이어 방식, AI 모델 및 추가 요청사항이 함께 저장됩니다.</p>
+        <input id="presetNameInput" class="control" type="text" placeholder="예: 유럽 바이어A 5색, 동남아 비비드 6색" />
+        <div class="refine-actions">
+          <button class="btn btn-ghost" id="btnCancelSavePreset" type="button">취소</button>
+          <button class="btn btn-primary" id="btnConfirmSavePreset" type="button">저장</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Color Picker Modal (Photoshop Square + Color Wheel) -->
+  <div class="modal hidden" id="colorPickerModal">
+    <div class="modal-backdrop" id="cpBackdrop"></div>
+    <div class="modal-content cp-content">
+      <div class="modal-head">
+        <h3 id="cpModalTitle">주 색상 선택</h3>
+        <div class="cp-head-right">
+          <div class="segmented segmented-sm" id="cpModeTabs">
+            <button type="button" class="seg-btn active" data-cp-mode="square">색상 피커</button>
+            <button type="button" class="seg-btn" data-cp-mode="wheel">색상환</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btnCloseCp" type="button">닫기</button>
+        </div>
+      </div>
+
+      <div class="cp-body">
+        <div class="cp-visual">
+          <!-- Square SV + Vertical Hue Bar -->
+          <div class="cp-square-pane" id="cpSquarePane">
+            <canvas id="cpSvCanvas" width="220" height="220"></canvas>
+            <canvas id="cpHueCanvas" width="26" height="220"></canvas>
+          </div>
+          <!-- Circular Hue Wheel + Inscribed SV Triangle -->
+          <div class="cp-wheel-pane hidden" id="cpWheelPane">
+            <canvas id="cpWheelCanvas" width="236" height="236"></canvas>
+          </div>
+        </div>
+
+        <div class="cp-controls">
+          <div class="cp-preview-row">
+            <div class="cp-preview-swatch" id="cpPreviewSwatch"></div>
+            <div class="cp-hex-col">
+              <label for="cpHexInput">HEX 코드</label>
+              <input id="cpHexInput" class="control" type="text" value="#2F9EC3" maxlength="7" />
+              <button class="btn btn-ghost btn-sm" id="btnCpEyedropper" type="button">💧 화면 스포이드</button>
+            </div>
+          </div>
+
+          <div class="cp-hsb-group">
+            <div class="cp-slider-row">
+              <span class="cp-lbl">H</span>
+              <input id="cpHRange" class="cp-range cp-hue-range" type="range" min="0" max="359" value="195" />
+              <input id="cpHNum" class="control cp-num" type="number" min="0" max="359" value="195" />
+              <span class="cp-unit">°</span>
+            </div>
+            <div class="cp-slider-row">
+              <span class="cp-lbl">S</span>
+              <input id="cpSRange" class="cp-range" type="range" min="0" max="100" value="76" />
+              <input id="cpSNum" class="control cp-num" type="number" min="0" max="100" value="76" />
+              <span class="cp-unit">%</span>
+            </div>
+            <div class="cp-slider-row">
+              <span class="cp-lbl">B</span>
+              <input id="cpBRange" class="cp-range" type="range" min="0" max="100" value="76" />
+              <input id="cpBNum" class="control cp-num" type="number" min="0" max="100" value="76" />
+              <span class="cp-unit">%</span>
+            </div>
+          </div>
+
+          <div class="cp-actions">
+            <button class="btn btn-primary" id="btnCpApply" type="button">+ 팔레트에 추가</button>
+            <button class="btn btn-ghost" id="btnCpDone" type="button">완료</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cp-footer">
+        <span class="cp-footer-lbl">선택된 팔레트:</span>
+        <div class="cp-mini-palette" id="cpMiniPalette"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Environment & Dependency Setup Modal (PhotoCraft & Antigravity CLI) -->
+  <div class="modal hidden" id="envModal">
+    <div class="modal-backdrop" id="envBackdrop"></div>
+    <div class="modal-content env-box">
+      <div class="modal-head">
+        <h3>환경 진단 및 경로 설정</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseEnv" type="button">닫기</button>
+      </div>
+      <div class="env-body">
+        <div class="env-card">
+          <div class="env-card-head">
+            <strong>1. PhotoCraft CLI (필수)</strong>
+            <span class="env-badge" id="envPcBadge">확인 중</span>
+          </div>
+          <p class="env-desc" id="envPcDesc">원단 컬러웨이 렌더링과 무압축 TIFF 저장을 위해 PhotoCraft가 필요합니다.</p>
+          <div class="env-path-row">
+            <input id="envPcPathInput" class="control" type="text" readonly placeholder="감지된 경로 없음" />
+            <button class="btn btn-ghost btn-sm" id="btnPickPcCli" type="button">경로 지정...</button>
+          </div>
+        </div>
+        <div class="env-card">
+          <div class="env-card-head">
+            <strong>2. Antigravity CLI (선택 — AI 에이전트 모드용)</strong>
+            <span class="env-badge" id="envAgyBadge">확인 중</span>
+          </div>
+          <p class="env-desc" id="envAgyDesc">AI 에이전트 모드를 사용하려면 Antigravity CLI 설치 및 로그인이 필요합니다. 미설치 PC에서도 <b>빠른 프리셋 (직접)</b> 모드는 제한 없이 동작합니다.</p>
+          <div class="env-actions-row">
+            <button class="btn btn-ghost btn-sm hidden" id="btnAgyLogin" type="button">브라우저 로그인 (agy login)</button>
+          </div>
+        </div>
+        <div class="env-footer">
+          <button class="btn btn-primary" id="btnRecheckEnv" type="button">상태 다시 확인</button>
+          <button class="btn btn-ghost" id="btnDoneEnv" type="button">닫기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-Update Approval Modal -->
+  <div class="modal hidden" id="updateModal">
+    <div class="modal-backdrop" id="updateBackdrop"></div>
+    <div class="modal-content env-box">
+      <div class="modal-head">
+        <h3 id="updateModalTitle">새 업데이트 안내</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseUpdateModal" type="button">닫기</button>
+      </div>
+      <div class="env-body">
+        <p class="env-desc" id="updateModalDesc">새 버전을 다운로드하여 설치할 수 있습니다.</p>
+        <pre class="update-notes" id="updateModalNotes"></pre>
+        <div class="progress-track hidden" id="updateProgressTrack">
+          <div class="progress-fill" id="updateProgressFill"></div>
+        </div>
+        <div class="env-desc" id="updateProgressLabel"></div>
+        <div class="env-footer">
+          <button class="btn btn-ghost" id="btnLaterUpdate" type="button">나중에</button>
+          <button class="btn btn-primary" id="btnInstallUpdate" type="button">지금 업데이트 및 재시작</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="color_picker.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

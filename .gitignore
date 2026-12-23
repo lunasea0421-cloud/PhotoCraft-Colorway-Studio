@@ -1,0 +1,25 @@
+# Textile source & output files (never commit proprietary designs)
+Input/
+Output/
+*.tif
+*.tiff
+*.psd
+*.psb
+*.pcraft
+
+# Local studio state, cache & secrets
+.context-compass/
+ui-app/.preview-cache/
+ui-app/.studio-settings.json
+*.key
+*.key.pub
+
+# Rust / Tauri build artifacts
+ui-app/src-tauri/target/
+ui-app/src-tauri/gen/
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
