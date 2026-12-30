@@ -274,7 +274,37 @@ fn clean_existing_cw_files(out_dir: &Path, prefix: &str) -> usize {
     removed
 }
 
-pub fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path) -> String {
+pub fn resolve_skill_dir(workspace_root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    candidates.push(workspace_root.join(".agents").join("skills").join("photocraft-colorway"));
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        candidates.push(
+            home.join("Documents")
+                .join("Antigravity")
+                .join("PhotoCraft_MCP")
+                .join(".agents")
+                .join("skills")
+                .join("photocraft-colorway"),
+        );
+        candidates.push(
+            home.join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("photocraft-colorway"),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            candidates.push(ancestor.join(".agents").join("skills").join("photocraft-colorway"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("SKILL.md").exists() && p.join("scripts").join("run_colorway.py").exists())
+}
+
+fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path, workspace_root: &Path) -> String {
     // If continuing an existing conversation for targeted refinement
     if req
         .conversation_id
@@ -335,10 +365,16 @@ pub fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path) -> String {
             palette_desc
         ));
     }
+    if let Some(skill_dir) = resolve_skill_dir(workspace_root) {
+        let skill_md = skill_dir.join("SKILL.md");
+        let run_script = skill_dir.join("scripts").join("run_colorway.py");
+        lines.push(format!("- 스킬 지침 경로(별도 경로 탐색 금지, 바로 읽기): {}", skill_md.display()));
+        lines.push(format!("- 실행 스크립트 경로: {}", run_script.display()));
+    }
     if req.layer_mode == "keep" {
-        lines.push("- 레이어 처리 방식: 원본 레이어 구조를 유지한 채 조정 레이어(layer.newAdjustmentLayer.*)로 색보정하고 tiffLayers: true로 저장".to_string());
+        lines.push("- 레이어 처리 방식: 원본 레이어 구조를 유지한 채 조정 레이어(layer.newAdjustmentLayer.*)로 색보정하고 tiffLayers: true로 저장 (`--layer-mode keep`, replaceColor 사용 금지 — 색상대별 hueSaturation/colorBalance/selectiveColor만 사용)".to_string());
     } else if req.layer_mode == "flatten" {
-        lines.push("- 레이어 처리 방식: 레이어를 병합(layer.flattenImage)하여 단일 레이어 TIFF로 저장".to_string());
+        lines.push("- 레이어 처리 방식: 레이어를 병합(layer.flattenImage)하여 단일 레이어 TIFF로 저장 (`--layer-mode flatten`, 대용량 replaceColor는 run_colorway.py가 자동 N분할 타일 처리하므로 별도 타일 스크립트 작성 금지)".to_string());
     }
     if req.preserve_light_ground {
         lines.push("- 바탕 보호: 흰색/아이보리 등 밝은 바탕의 명도와 색감을 최대한 유지하고 모티브 위주로 색을 변경해 주세요.".to_string());
@@ -348,7 +384,7 @@ pub fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path) -> String {
     }
 
     lines.push(
-        "- 작업 절차: 원본 미리보기 확인 → 컬러웨이 설계 → PhotoCraft MCP(run_colorway.py) 실행 → 결과 썸네일 시각 검수 → 완료 보고."
+        "- 작업 절차: 위 SKILL.md 치트시트 참고(command_list 반복 조회 금지) → 원본 미리보기 확인 → 프리뷰 튜닝은 최대 2회 이내로 확정 → run_colorway.py 실행 → 결과 썸네일 시각 검수 → 완료 보고."
             .to_string(),
     );
 
@@ -416,7 +452,7 @@ async fn run_agy_cli(
     active_pid: Arc<Mutex<Option<u32>>>,
 ) {
     let agy_bin = find_agy_binary().unwrap_or_else(|| PathBuf::from("agy"));
-    let prompt = build_ai_prompt(&req, &out_dir);
+    let prompt = build_ai_prompt(&req, &out_dir, &workspace_root);
 
     emit_event(
         &app,

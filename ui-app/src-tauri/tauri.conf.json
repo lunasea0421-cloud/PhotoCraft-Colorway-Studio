@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "productName": "PhotoCraft Colorway Studio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.wooridsn.photocraft-colorway-studio",
   "build": {
     "frontendDist": "../ui"

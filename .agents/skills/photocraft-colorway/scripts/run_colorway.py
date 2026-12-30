@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -24,6 +25,12 @@ if hasattr(sys.stderr, "reconfigure"):
 DEFAULT_PHOTOCRAFT_CLI = r"C:\Program Files\PhotoCraft\photocraft-cli.exe"
 SKILL_DIR = Path(__file__).resolve().parent.parent
 PRESETS_PATH = SKILL_DIR / "references" / "style_presets.json"
+# replaceColor는 픽셀당 ~62B를 요구하며 PhotoCraft 단일 작업 한계는 8192MB.
+# 1.1억 픽셀(~6.8GB) 초과 시 자동으로 상하 N분할 무손실 타일 파이프라인으로 전환.
+MAX_REPLACE_COLOR_PIXELS = 110_000_000
+ADJUSTMENT_LAYER_UNSUPPORTED = {
+    "image.adjustments.replaceColor",
+}
 
 
 def load_presets() -> dict:
@@ -536,6 +543,12 @@ def inspect_document_layers(cli_path: str, input_path: Path) -> dict:
 
 def _to_adjustment_layer_steps(steps: list[dict]) -> list[dict]:
     """image.adjustments.* 단계를 비파괴 layer.newAdjustmentLayer.* 단계로 변환."""
+    unsupported = [st.get("id", "") for st in steps if st.get("id", "") in ADJUSTMENT_LAYER_UNSUPPORTED]
+    if unsupported:
+        raise RuntimeError(
+            f"레이어 유지(keep) 모드에서는 조정 레이어로 변환할 수 없는 명령이 포함되어 있습니다: {unsupported}. "
+            "대신 색상대별 image.adjustments.hueSaturation, colorBalance, selectiveColor를 사용해 주세요."
+        )
     converted = []
     for st in steps:
         sid = st.get("id", "")
@@ -546,6 +559,96 @@ def _to_adjustment_layer_steps(steps: list[dict]) -> list[dict]:
         else:
             converted.append({"id": sid, "params": params})
     return converted
+
+
+def _uses_replace_color(steps: list[dict]) -> bool:
+    return any(st.get("id") == "image.adjustments.replaceColor" for st in steps)
+
+
+def _check_batch_result(resp: dict, context: str = "") -> None:
+    """command_batch 응답 내부의 개별 step 실패(failed > 0 / ok: false)를 검출."""
+    try:
+        txt = resp.get("result", {}).get("content", [{}])[0].get("text", "")
+        data = json.loads(txt) if txt else {}
+    except Exception:
+        return
+    if isinstance(data, dict) and data.get("failed", 0) > 0:
+        errs = [
+            r.get("error") or r.get("code")
+            for r in data.get("results", [])
+            if isinstance(r, dict) and not r.get("ok", True)
+        ]
+        prefix = f"[{context}] " if context else ""
+        raise RuntimeError(f"{prefix}command_batch 일부 단계 실패: {errs}")
+
+
+def _pil_tiff_compression(compression: str) -> str:
+    return {
+        "none": "raw",
+        "lzw": "tiff_lzw",
+        "zip": "tiff_adobe_deflate",
+    }.get(compression, "raw")
+
+
+def _run_tiled_colorway(
+    flat_src_path: Path,
+    out_path: Path,
+    steps: list[dict],
+    tile_client: PhotoCraftMCPClient,
+    tmp_dir: Path,
+    compression: str,
+    width: int,
+    height: int,
+    dpi: tuple[float, float],
+    cw_label: str,
+) -> None:
+    """replaceColor 메모리 한계(8192MB) 회피를 위한 무손실 상하 N분할 타일 처리 후 재결합."""
+    num_tiles = max(2, math.ceil((width * height) / MAX_REPLACE_COLOR_PIXELS))
+    tile_steps = [st for st in steps if st.get("id") != "layer.flattenImage"]
+    print(
+        f"AUTO_TILE: {cw_label} | {width}x{height} ({width * height:,}px) -> "
+        f"상하 {num_tiles}분할 무손실 타일 처리"
+    )
+
+    merged = Image.new("RGB", (width, height))
+    strip_h = math.ceil(height / num_tiles)
+
+    with Image.open(flat_src_path) as src_im:
+        for t_idx in range(num_tiles):
+            y0 = t_idx * strip_h
+            y1 = min(height, (t_idx + 1) * strip_h)
+            if y0 >= y1:
+                break
+
+            tile_in_name = f"tile_{t_idx}_in.tif"
+            tile_out_name = f"tile_{t_idx}_out.tif"
+            tile_in_path = tmp_dir / tile_in_name
+            tile_out_path = tmp_dir / tile_out_name
+
+            crop_im = src_im.crop((0, y0, width, y1))
+            if crop_im.mode != "RGB":
+                crop_im = crop_im.convert("RGB")
+            crop_im.save(tile_in_path, format="TIFF", compression="raw", dpi=dpi)
+            crop_im.close()
+
+            tile_client.call_tool("doc_open", {"path": tile_in_name, "approve_high_memory": True})
+            batch_res = tile_client.call_tool("command_batch", {"steps": tile_steps})
+            _check_batch_result(batch_res, context=f"{cw_label} tile {t_idx + 1}/{num_tiles}")
+            tile_client.call_tool("doc_save", {"path": tile_out_name, "tiffCompression": "none"})
+            tile_client.call_tool("doc_close", {"force": True})
+
+            with Image.open(tile_out_path) as done_tile:
+                tile_rgb = done_tile.convert("RGB") if done_tile.mode != "RGB" else done_tile
+                merged.paste(tile_rgb, (0, y0))
+
+            for p in (tile_in_path, tile_out_path):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    merged.save(out_path, format="TIFF", compression=_pil_tiff_compression(compression), dpi=dpi)
+    merged.close()
 
 
 def main() -> None:
@@ -637,6 +740,9 @@ def main() -> None:
     write_root = output_dir
 
     client = PhotoCraftMCPClient(args.cli, read_root, write_root)
+    tile_tmp_ctx: tempfile.TemporaryDirectory | None = None
+    tile_client: PhotoCraftMCPClient | None = None
+    flat_src_cache: Path | None = None
     sheet_items: list[tuple[str, Path]] = []
 
     try:
@@ -648,12 +754,19 @@ def main() -> None:
         for offset, cw in enumerate(colorways):
             idx = args.start_index + offset
             out_name = f"{prefix} cw-{idx}{args.suffix}.tif"
+            saved_path = output_dir / out_name
             client.call_tool("doc_open", {"path": input_path.name, "approve_high_memory": True})
 
             # 멀티레이어 또는 그룹 레이어가 활성화된 TIFF는 보정 명령이 무시되므로 자동 Flatten 처리
             insp = client.call_tool("doc_inspect", {})
+            doc_w = doc_h = 0
+            doc_dpi = (300.0, 300.0)
             try:
                 doc_info = json.loads(insp["result"]["content"][0]["text"])
+                doc_w = int(doc_info.get("width", 0))
+                doc_h = int(doc_info.get("height", 0))
+                res_val = float(doc_info.get("resolution", 300.0) or 300.0)
+                doc_dpi = (res_val, res_val)
                 layers = doc_info.get("layers", [])
                 needs_flatten = (
                     len(layers) != 1
@@ -663,20 +776,63 @@ def main() -> None:
             except Exception:
                 needs_flatten = False
 
-            if needs_flatten and args.layer_mode == "keep":
-                steps_to_run = _to_adjustment_layer_steps(cw["steps"])
-                save_args = {"path": out_name, "tiffCompression": args.compression, "tiffLayers": True}
+            preserve_layers = needs_flatten and args.layer_mode == "keep"
+            needs_auto_tile = (
+                (not preserve_layers)
+                and _uses_replace_color(cw["steps"])
+                and (doc_w * doc_h > MAX_REPLACE_COLOR_PIXELS)
+            )
+
+            if needs_auto_tile:
+                # 대용량 + flatten + replaceColor: 상하 N분할 무손실 타일 파이프라인 자동 전환
+                if tile_tmp_ctx is None:
+                    tile_tmp_ctx = tempfile.TemporaryDirectory(prefix="photocraft_tiles_")
+                    tmp_dir = Path(tile_tmp_ctx.name)
+                    tile_client = PhotoCraftMCPClient(args.cli, tmp_dir, tmp_dir)
+                else:
+                    tmp_dir = Path(tile_tmp_ctx.name)
+
+                if flat_src_cache is None:
+                    if (not needs_flatten) and input_path.suffix.lower() in (".tif", ".tiff"):
+                        flat_src_cache = input_path
+                    else:
+                        # 멀티레이어/비-TIFF는 PhotoCraft에서 1회 평탄화해 임시 TIFF로 추출
+                        flat_tmp_name = f"__flat_src_{prefix}.tif"
+                        flat_tmp_path = output_dir / flat_tmp_name
+                        client.call_tool("command_batch", {"steps": [{"id": "layer.flattenImage", "params": {}}]})
+                        client.call_tool("doc_save", {"path": flat_tmp_name, "tiffCompression": "none"})
+                        flat_src_cache = tmp_dir / "__flat_src.tif"
+                        flat_tmp_path.replace(flat_src_cache)
+
+                client.call_tool("doc_close", {"force": True})
+                assert tile_client is not None
+                _run_tiled_colorway(
+                    flat_src_path=flat_src_cache,
+                    out_path=saved_path,
+                    steps=list(cw["steps"]),
+                    tile_client=tile_client,
+                    tmp_dir=tmp_dir,
+                    compression=args.compression,
+                    width=doc_w,
+                    height=doc_h,
+                    dpi=doc_dpi,
+                    cw_label=f"cw-{idx} ({cw.get('name', '')})",
+                )
             else:
-                steps_to_run = list(cw["steps"])
-                if needs_flatten:
-                    steps_to_run.insert(0, {"id": "layer.flattenImage", "params": {}})
-                save_args = {"path": out_name, "tiffCompression": args.compression}
+                if preserve_layers:
+                    steps_to_run = _to_adjustment_layer_steps(cw["steps"])
+                    save_args = {"path": out_name, "tiffCompression": args.compression, "tiffLayers": True}
+                else:
+                    steps_to_run = list(cw["steps"])
+                    if needs_flatten:
+                        steps_to_run.insert(0, {"id": "layer.flattenImage", "params": {}})
+                    save_args = {"path": out_name, "tiffCompression": args.compression}
 
-            client.call_tool("command_batch", {"steps": steps_to_run})
-            client.call_tool("doc_save", save_args)
-            client.call_tool("doc_close", {"force": True})
+                batch_res = client.call_tool("command_batch", {"steps": steps_to_run})
+                _check_batch_result(batch_res, context=f"cw-{idx}")
+                client.call_tool("doc_save", save_args)
+                client.call_tool("doc_close", {"force": True})
 
-            saved_path = output_dir / out_name
             print(f"DONE: {saved_path} | {cw.get('name', '')} ({saved_path.stat().st_size} bytes)")
 
             if args.preview_dir:
@@ -685,6 +841,10 @@ def main() -> None:
                 sheet_items.append((f"cw-{idx}: {cw.get('name', '')}", prev_path))
     finally:
         client.close()
+        if tile_client is not None:
+            tile_client.close()
+        if tile_tmp_ctx is not None:
+            tile_tmp_ctx.cleanup()
 
     if args.contact_sheet and sheet_items:
         build_contact_sheet(sheet_items, args.contact_sheet.resolve())

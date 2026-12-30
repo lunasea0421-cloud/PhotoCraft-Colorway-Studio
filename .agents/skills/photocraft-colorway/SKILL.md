@@ -16,8 +16,9 @@ description: >-
 ## 1. 작업 전 확인 절차
 
 1. **원본 확인 (필수)**:
-   - 먼저 입력 파일의 해상도·모드·레이어 구조(`photocraft-cli info`)와 **원본 이미지 시각 미리보기**를 확인합니다.
-   - 8192×8192px(67,108,864px) 초과 대용량 파일은 PhotoCraft MCP `render_preview` 상한을 넘으므로, `scripts/run_colorway.py --preview-only`로 썸네일을 생성해 눈으로 확인합니다.
+   - 먼저 입력 파일의 해상도·모드·레이어 구조(`photocraft-cli info --approve-high-memory "<파일>"`)와 **원본 이미지 시각 미리보기**를 확인합니다.
+   - 대용량 레이어드 TIFF/PSD(2.9GB 메모리 초과)는 기본 `photocraft-cli info`가 거부하므로 반드시 `--approve-high-memory`를 붙입니다.
+   - 8192×8192px 초과 대용량 파일은 PhotoCraft MCP `render_preview` 상한을 넘으므로, `scripts/run_colorway.py --preview-only`로 썸네일을 생성해 눈으로 확인합니다.
    - 원본의 **패턴 유형**(원보더/양보더 그라데이션, 올오버 플로럴, 회화·추상 다색 패턴)과 **원래 주조색(Base Hue)**을 파악합니다.
 2. **프로파일(무드 / 국가 / 업체) 선택**:
    - 사용자가 국가(예: 유럽, 일본, 중동, 동남아, 미국, 국내)나 특정 업체(바이어)를 지정한 경우 [market_profiles.md](./references/market_profiles.md)와 [style_presets.json](./references/style_presets.json)에서 해당 프로파일을 선택합니다.
@@ -74,13 +75,82 @@ python ".agents\skills\photocraft-colorway\scripts\run_colorway.py" `
   --count 6
 ```
 
-### 시각적 검증 (필수)
+### 시각적 검증 및 토큰 절감 규칙 (필수)
+- **프리뷰 튜닝 상한**: 프리뷰 이미지로 커스텀 JSON 파라미터를 실험할 때는 **최대 2회(초안 v1 → 보완 v2)** 이내로 마무리하고 즉시 본 생성(`run_colorway.py`)으로 넘어갑니다. 3회 이상 미세 튜닝을 반복하지 마세요.
+- **대용량 파일(1억 픽셀 이상 / 수백 MB~1.5GB+) 처리 규칙**:
+  - `run_colorway.py`는 `doc_open`에 `approve_high_memory: true`가 기본 적용되어 있어 1.5GB+ 파일도 바로 엽니다.
+  - **`flatten` 모드(기본)**: `replaceColor`가 포함되고 원본이 **1.1억 픽셀**을 초과하면 PhotoCraft 단일 작업 메모리 상한(8,192 MB)을 넘지 않도록 **`run_colorway.py`가 자동으로 상하 N분할 무손실 타일 처리 → 원본 해상도·DPI 재결합**을 수행합니다. 에이전트가 별도 타일링 스크립트를 즉석에서 작성하지 말고 `--custom-json`으로 `run_colorway.py`에 넘기세요.
+  - **`keep` 모드(레이어 유지)**: 타일 분할을 사용하지 않고 원본 레이어 위에 비파괴 조정 레이어(`layer.newAdjustmentLayer.*`)를 얹습니다. `replaceColor`는 조정 레이어를 지원하지 않으므로 **`keep` 모드에서는 반드시 `hueSaturation`(색상대별), `colorBalance`, `selectiveColor`만 사용**하세요. (이 명령어들은 1.4GB+ 파일에서도 메모리 상한 없이 1~2초 만에 동작합니다.)
 - 생성이 끝나면 `--preview-dir`에 저장된 각 컬러웨이 썸네일(또는 `--contact-sheet` 비교 시트)을 **`read_file`로 직접 눈으로 확인**합니다.
-- 다음 항목을 점검하고 이상이 있으면 파라미터를 미세 조정해 해당 컬러웨이만 재생성합니다:
+- 다음 항목을 점검하고 명백한 결함이 있을 때만 해당 컬러웨이만 재생성합니다:
   - 그라데이션 밴딩·하이라이트 날림(클리핑) 여부
   - 어두운 영역 뭉개짐 여부
   - 컬러웨이 간 변별력 (비슷한 톤이 중복되지 않았는지)
   - 출력 파일 크기·해상도·파일명 규칙 준수 여부
+
+---
+
+## 3-1. PhotoCraft 보정 명령어 JSON 치트시트 (`command_list` 재조회 불필요)
+
+`--custom-json` 파일 작성 시 아래 스키마를 바로 사용하세요. 매 세션마다 `mcp:command_list`를 반복 조회하지 마세요.
+
+```json
+{
+  "colorways": [
+    {
+      "name": "cw-1 설명",
+      "steps": [
+        {
+          "id": "image.adjustments.hueSaturation",
+          "params": {
+            "hue": 0, "saturation": 0, "lightness": 0,
+            "reds":     { "hue": 15,  "saturation": 10, "lightness": 0 },
+            "yellows":  { "hue": -10, "saturation": 0,  "lightness": 0 },
+            "greens":   { "hue": 0,   "saturation": 0,  "lightness": 0 },
+            "cyans":    { "hue": 20,  "saturation": 5,  "lightness": 0 },
+            "blues":    { "hue": -15, "saturation": 0,  "lightness": 0 },
+            "magentas": { "hue": 0,   "saturation": 0,  "lightness": 0 }
+          }
+        },
+        {
+          "id": "image.adjustments.colorBalance",
+          "params": {
+            "shadows": [0, 0, 0],
+            "midtones": [10, 0, -10],
+            "highlights": [0, 0, 0],
+            "preserveLuminosity": true
+          }
+        },
+        {
+          "id": "image.adjustments.selectiveColor",
+          "params": {
+            "reds": [0, 0, 0, 0],
+            "yellows": [0, 0, 0, 0],
+            "greens": [0, 0, 0, 0],
+            "cyans": [0, 0, 0, 0],
+            "blues": [0, 0, 0, 0],
+            "magentas": [0, 0, 0, 0],
+            "whites": [0, 0, 0, 0],
+            "neutrals": [0, 0, 0, 0],
+            "blacks": [0, 0, 0, 0]
+          }
+        },
+        {
+          "id": "image.adjustments.replaceColor",
+          "params": {
+            "color": "#3A5F7D",
+            "fuzziness": 45,
+            "hue": 25,
+            "saturation": 10,
+            "lightness": 5
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+> **주의**: `selectiveColor`의 각 색상대 값은 `[cyan, magenta, yellow, black]` 4원소 배열입니다. `replaceColor`는 `targetHex`가 아닌 `color` 키를 사용하며, `flatten` 모드에서만 사용할 수 있습니다.
 
 ---
 
