@@ -2,7 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const state = {
-  appVersion: "0.1.5",
+  appVersion: "0.1.6",
   workspaceRoot: "",
   presets: null,
   photocraftCliPath: "",
@@ -36,6 +36,7 @@ const state = {
   colorPickerContext: null, // null | { type: "main" } | { type: "slot", setIdx, slotIdx } | { type: "addSlot", setIdx }
   dragPayload: null,
   colorIntensity: 100,
+  recolorSoftness: 55,
   livePreviewIdx: 0,
   isLayeredInput: false,
   layerMode: "keep",
@@ -136,6 +137,10 @@ const els = {
   colorIntensitySlider: document.getElementById("colorIntensitySlider"),
   colorIntensityValue: document.getElementById("colorIntensityValue"),
   btnResetIntensity: document.getElementById("btnResetIntensity"),
+  recolorSoftnessWrap: document.getElementById("recolorSoftnessWrap"),
+  recolorSoftnessSlider: document.getElementById("recolorSoftnessSlider"),
+  recolorSoftnessValue: document.getElementById("recolorSoftnessValue"),
+  btnResetSoftness: document.getElementById("btnResetSoftness"),
   paletteLivePreviewWrap: document.getElementById("paletteLivePreviewWrap"),
   livePreviewTabs: document.getElementById("livePreviewTabs"),
   livePreviewSubinfo: document.getElementById("livePreviewSubinfo"),
@@ -774,6 +779,7 @@ function captureCurrentSettings() {
     })),
     recolor_ratios_by_k: JSON.parse(JSON.stringify(state.recolorRatiosByK)),
     color_intensity: state.colorIntensity,
+    recolor_softness: state.recolorSoftness,
     count: parseInt(els.countInput.value, 10) || 5,
     layer_mode: state.layerMode,
     output_dir: state.customOutputDir || "",
@@ -870,7 +876,13 @@ function applySettingsSnapshot(snap) {
   } else {
     state.colorIntensity = 100;
   }
+  if (typeof snap.recolor_softness === "number" && snap.recolor_softness >= 0 && snap.recolor_softness <= 100) {
+    state.recolorSoftness = Math.round(snap.recolor_softness);
+  } else {
+    state.recolorSoftness = 55;
+  }
   updateIntensityDisplay();
+  updateSoftnessDisplay();
   if (typeof snap.count === "number" && snap.count >= 1 && snap.count <= 12) {
     els.countInput.value = String(snap.count);
   }
@@ -1476,6 +1488,9 @@ function renderTargetColors() {
   if (els.paletteIntensityBox) {
     els.paletteIntensityBox.classList.toggle("hidden", !hasAnyPaletteWork);
   }
+  if (els.recolorSoftnessWrap) {
+    els.recolorSoftnessWrap.classList.toggle("hidden", !(isRecolor && validVariants.some((v) => v.colors.length >= 2)));
+  }
 
   if (!isRecolor && list.length > 0) {
     els.countInput.value = String(list.length);
@@ -1800,6 +1815,18 @@ function updateIntensityDisplay() {
   els.colorIntensityValue.textContent = `${v}% · ${tag}`;
 }
 
+function updateSoftnessDisplay() {
+  if (!els.recolorSoftnessSlider || !els.recolorSoftnessValue) return;
+  const v = state.recolorSoftness;
+  els.recolorSoftnessSlider.value = String(v);
+  let tag = "자연스럽게";
+  if (v <= 20) tag = "또렷 · 그래픽";
+  else if (v <= 40) tag = "선명한 경계";
+  else if (v >= 80) tag = "수채화 · 실크";
+  else if (v >= 65) tag = "부드러운 번짐";
+  els.recolorSoftnessValue.textContent = `${v}% · ${tag}`;
+}
+
 let _livePreviewRaf = null;
 function scheduleLivePreview() {
   if (_livePreviewRaf) return;
@@ -1862,34 +1889,50 @@ function renderRecolorLivePreview() {
 
   const mapOff = activeVar.mapping_offset || 0;
   const rAvg = 1.0 / k;
-  const iScale = intensity <= 1.0 ? intensity : 1.0 + 0.85 * (intensity - 1.0);
-  const lStrength = intensity <= 1.0 ? 0.50 + 0.50 * intensity : 1.0;
+  const softness = Math.max(0, Math.min(1, (state.recolorSoftness ?? 55) / 100));
+  const iScale = intensity <= 1.0 ? intensity : 1.0 + 0.80 * (intensity - 1.0);
+  const lMixBase = 0.50 + 0.50 * (1.0 - 0.35 * softness);
+  const lMix = intensity <= 1.0 ? lMixBase * (0.45 + 0.55 * intensity) : lMixBase;
 
-  let sepSum = 0, sepCnt = 0;
+  const wL = 0.65, wC = 2.0;
+  const sepMult = 0.36 + 0.36 * softness;
+  const priorExp = 0.72 - 0.32 * softness;
+  const edgePow = 0.42 + 0.32 * softness;
+  const cFloor = 0.78 - 0.40 * softness;
+  const softCBoost = 1.0 + 0.18 * softness;
+
+  const nnDists = new Float64Array(k);
   for (let i = 0; i < k; i++) {
-    for (let j = i + 1; j < k; j++) {
-      const c1 = clusters[i], c2 = clusters[j];
-      sepSum += Math.sqrt(0.55 * (c1.L - c2.L) ** 2 + 2.2 * ((c1.a - c2.a) ** 2 + (c1.b - c2.b) ** 2));
-      sepCnt++;
+    let md = Infinity;
+    const c1 = clusters[i];
+    for (let j = 0; j < k; j++) {
+      if (i === j) continue;
+      const c2 = clusters[j];
+      const dist = Math.sqrt(wL * (c1.L - c2.L) ** 2 + wC * ((c1.a - c2.a) ** 2 + (c1.b - c2.b) ** 2));
+      if (dist < md) md = dist;
     }
+    nnDists[i] = Number.isFinite(md) ? md : 0.20;
   }
-  const avgSep = sepCnt > 0 ? sepSum / sepCnt : 0.20;
-  const baseSigma = Math.max(0.042, Math.min(0.095, avgSep * 0.36));
 
   const slots = [];
   for (let i = 0; i < k; i++) {
-    const sc = clusters[(i + mapOff) % k];
+    const srcIdx = (i + mapOff) % k;
+    const sc = clusters[srcIdx];
     const [tL, ta, tb] = _rgbToOklab(..._hexToRgb01(activeVar.colors[i]));
     const tC = Math.sqrt(ta * ta + tb * tb);
     const tH = Math.atan2(tb, ta);
     const rK = Math.max(0.05, (activeVar.ratios[i] || 10) / 100);
     const ratioRel = Math.max(0.18, Math.min(2.8, rK / rAvg));
-    const sigma = baseSigma * (0.76 + 0.38 * Math.sqrt(ratioRel));
+    const baseSigI = Math.max(0.042, Math.min(0.16, nnDists[srcIdx] * sepMult));
+    const sigma = baseSigI * (0.82 + 0.28 * Math.sqrt(ratioRel));
     const inv2Sig2 = 1.0 / (2.0 * sigma * sigma);
-    const prior = Math.pow(ratioRel, 0.72);
+    const prior = Math.pow(ratioRel, priorExp);
+    const slC = Math.max(0.18, Math.min(0.85, sc.L));
+    const tlC = Math.max(0.18, Math.min(0.88, tL));
+    const gamma = Math.max(0.62, Math.min(1.65, Math.log(tlC) / Math.log(slC)));
     slots.push({
-      sL: sc.L, sa: sc.a, sb: sc.b, sC: Math.max(0.04, sc.C),
-      tL, tC, cosH: Math.cos(tH), sinH: Math.sin(tH),
+      sL: sc.L, sa: sc.a, sb: sc.b, sC: Math.max(0.045, sc.C),
+      tL, tC, gamma, cosH: Math.cos(tH), sinH: Math.sin(tH),
       inv2Sig2, prior,
     });
   }
@@ -1908,19 +1951,24 @@ function renderRecolorLivePreview() {
   for (let i = 0; i < sArr.length; i += 4) {
     const [L, a, b] = _rgbToOklab(sArr[i] / 255, sArr[i + 1] / 255, sArr[i + 2] / 255);
     const C = Math.sqrt(a * a + b * b);
+    const lSafe = Math.max(0.001, Math.min(0.999, L));
 
     let wSum = 0, accL = 0, accA = 0, accB = 0;
     for (let j = 0; j < k; j++) {
       const sl = slots[j];
       const dL = L - sl.sL, da = a - sl.sa, db = b - sl.sb;
-      const d2 = 0.55 * dL * dL + 2.2 * (da * da + db * db);
+      const d2 = wL * dL * dL + wC * (da * da + db * db);
       const wj = sl.prior * Math.exp(-d2 * sl.inv2Sig2) + 1e-12;
 
-      const baseOutL = Math.max(0.03, Math.min(0.97, sl.tL + dL * 0.72));
-      const outLj = L + (baseOutL - L) * lStrength;
-      const lumEnv = 1.0 - Math.max(0, Math.min(0.55, Math.abs(outLj - sl.tL) * 1.15));
-      const cMod = 0.78 + 0.22 * Math.max(0, Math.min(1.4, C / sl.sC));
-      const outCj = Math.max(0, Math.min(0.37, sl.tC * lumEnv * cMod * iScale));
+      const curveL = Math.pow(lSafe, sl.gamma);
+      const addL = Math.max(0.03, Math.min(0.97, sl.tL + dL * 0.72));
+      const targetLj = addL * (1.0 - softness) + curveL * softness;
+      const outLj = Math.max(0.02, Math.min(0.98, L + (targetLj - L) * lMix));
+
+      const edgeFade = Math.pow(Math.max(0, Math.sin(Math.PI * outLj)), edgePow);
+      const cRatio = Math.max(0, Math.min(1.55, C / sl.sC));
+      const cMod = cFloor + (1.0 - cFloor) * Math.pow(cRatio, 0.72);
+      const outCj = Math.max(0, Math.min(0.37, sl.tC * edgeFade * cMod * iScale * softCBoost));
 
       wSum += wj;
       accL += wj * outLj;
@@ -2168,6 +2216,7 @@ async function startJob(customReq = null) {
     palette_mode: activeSource === "palette" ? state.paletteMode : "individual",
     recolor_variants: recolorVariants,
     color_intensity: state.colorIntensity,
+    recolor_softness: state.recolorSoftness,
     layer_mode: state.isLayeredInput ? state.layerMode : "",
     preserve_light_ground: els.chkPreserveLightGround.checked,
     clean_existing: els.chkCleanExisting.checked,
@@ -2863,6 +2912,24 @@ if (els.btnResetIntensity) {
   els.btnResetIntensity.addEventListener("click", () => {
     state.colorIntensity = 100;
     updateIntensityDisplay();
+    renderPaletteLivePreview();
+    scheduleSaveSettings();
+  });
+}
+if (els.recolorSoftnessSlider) {
+  els.recolorSoftnessSlider.addEventListener("input", () => {
+    state.recolorSoftness = parseInt(els.recolorSoftnessSlider.value, 10) || 0;
+    updateSoftnessDisplay();
+    scheduleLivePreview();
+  });
+  els.recolorSoftnessSlider.addEventListener("change", () => {
+    scheduleSaveSettings();
+  });
+}
+if (els.btnResetSoftness) {
+  els.btnResetSoftness.addEventListener("click", () => {
+    state.recolorSoftness = 55;
+    updateSoftnessDisplay();
     renderPaletteLivePreview();
     scheduleSaveSettings();
   });

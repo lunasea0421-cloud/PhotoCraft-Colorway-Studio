@@ -173,6 +173,19 @@
               <span>원본 결 (100%)</span>
               <span>비비드 (200%)</span>
             </div>
+            <div class="softness-wrap hidden" id="recolorSoftnessWrap">
+              <div class="intensity-head" style="margin-top:6px;">
+                <span class="intensity-label">그라데이션 부드러움</span>
+                <span class="intensity-value-badge" id="recolorSoftnessValue">55% · 자연스럽게</span>
+                <button class="btn-link" id="btnResetSoftness" type="button">초기화</button>
+              </div>
+              <input type="range" id="recolorSoftnessSlider" class="intensity-slider" min="0" max="100" step="5" value="55" />
+              <div class="intensity-ticks">
+                <span>또렷하게 (0%)</span>
+                <span>자연스럽게 (55%)</span>
+                <span>수채화 (100%)</span>
+              </div>
+            </div>
             <div class="live-preview-wrap hidden" id="paletteLivePreviewWrap">
               <div class="live-preview-head">
                 <span class="live-preview-title">실시간 색감 미리보기</span>

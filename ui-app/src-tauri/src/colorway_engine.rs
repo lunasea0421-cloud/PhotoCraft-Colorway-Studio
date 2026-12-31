@@ -926,39 +926,53 @@ pub fn build_multi_recolor_lut_text(
     mapping_offset: usize,
     preserve_light_ground: bool,
     color_intensity: u32,
+    recolor_softness: u32,
     size: usize,
 ) -> String {
     let k = clusters.len().min(dst_rgbs.len());
     let intensity = (color_intensity as f64 / 100.0).clamp(0.30, 2.00);
+    let softness = (recolor_softness as f64 / 100.0).clamp(0.0, 1.0);
     let r_avg = 1.0 / (k.max(1) as f64);
     let i_scale = if intensity <= 1.0 {
         intensity
     } else {
-        1.0 + 0.85 * (intensity - 1.0)
+        1.0 + 0.80 * (intensity - 1.0)
     };
-    let l_strength = if intensity <= 1.0 {
-        0.50 + 0.50 * intensity
+    let l_mix_base = 0.50 + 0.50 * (1.0 - 0.35 * softness);
+    let l_mix = if intensity <= 1.0 {
+        l_mix_base * (0.45 + 0.55 * intensity)
     } else {
-        1.0
+        l_mix_base
     };
 
-    let (mut sep_sum, mut sep_cnt) = (0.0_f64, 0usize);
+    let w_l = 0.65_f64;
+    let w_c = 2.0_f64;
+    let sep_mult = 0.36 + 0.36 * softness;
+    let prior_exp = 0.72 - 0.32 * softness;
+    let edge_pow = 0.42 + 0.32 * softness;
+    let c_floor = 0.78 - 0.40 * softness;
+    let soft_c_boost = 1.0 + 0.18 * softness;
+
+    let mut nn_dists = vec![0.20_f64; k];
     for i in 0..k {
-        for j in (i + 1)..k {
-            let c1 = &clusters[i];
+        let mut md = f64::INFINITY;
+        let c1 = &clusters[i];
+        for j in 0..k {
+            if i == j {
+                continue;
+            }
             let c2 = &clusters[j];
-            sep_sum += (0.55 * (c1.l - c2.l).powi(2)
-                + 2.2 * ((c1.a - c2.a).powi(2) + (c1.b - c2.b).powi(2)))
+            let d = (w_l * (c1.l - c2.l).powi(2)
+                + w_c * ((c1.a - c2.a).powi(2) + (c1.b - c2.b).powi(2)))
             .sqrt();
-            sep_cnt += 1;
+            if d < md {
+                md = d;
+            }
+        }
+        if md.is_finite() {
+            nn_dists[i] = md;
         }
     }
-    let avg_sep = if sep_cnt > 0 {
-        sep_sum / sep_cnt as f64
-    } else {
-        0.20
-    };
-    let base_sigma = (avg_sep * 0.36).clamp(0.042, 0.095);
 
     struct Slot {
         sl: f64,
@@ -967,6 +981,7 @@ pub fn build_multi_recolor_lut_text(
         sc: f64,
         tl: f64,
         tc: f64,
+        gamma: f64,
         cos_h: f64,
         sin_h: f64,
         inv_2sig2: f64,
@@ -975,22 +990,28 @@ pub fn build_multi_recolor_lut_text(
 
     let mut slots: Vec<Slot> = Vec::with_capacity(k);
     for i in 0..k {
-        let sc = &clusters[(i + mapping_offset) % k];
+        let src_idx = (i + mapping_offset) % k;
+        let sc = &clusters[src_idx];
         let (tl, ta, tb) = rgb01_to_oklab(dst_rgbs[i].0, dst_rgbs[i].1, dst_rgbs[i].2);
         let tc = (ta * ta + tb * tb).sqrt();
         let th = tb.atan2(ta);
         let r_k = (ratios.get(i).copied().unwrap_or(10) as f64 / 100.0).max(0.05);
         let ratio_rel = (r_k / r_avg).clamp(0.18, 2.8);
-        let sigma = base_sigma * (0.76 + 0.38 * ratio_rel.sqrt());
+        let base_sig_i = (nn_dists[src_idx] * sep_mult).clamp(0.042, 0.16);
+        let sigma = base_sig_i * (0.82 + 0.28 * ratio_rel.sqrt());
         let inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
-        let prior = ratio_rel.powf(0.72);
+        let prior = ratio_rel.powf(prior_exp);
+        let sl_c = sc.l.clamp(0.18, 0.85);
+        let tl_c = tl.clamp(0.18, 0.88);
+        let gamma = (tl_c.ln() / sl_c.ln()).clamp(0.62, 1.65);
         slots.push(Slot {
             sl: sc.l,
             sa: sc.a,
             sb: sc.b,
-            sc: sc.c.max(0.04),
+            sc: sc.c.max(0.045),
             tl,
             tc,
+            gamma,
             cos_h: th.cos(),
             sin_h: th.sin(),
             inv_2sig2,
@@ -1013,20 +1034,25 @@ pub fn build_multi_recolor_lut_text(
                 let rv = ri as f64 / denom;
                 let (l_val, a_val, b_val) = rgb01_to_oklab(rv, gv, bv);
                 let c_val = (a_val * a_val + b_val * b_val).sqrt();
+                let l_safe = l_val.clamp(0.001, 0.999);
 
                 let (mut w_sum, mut acc_l, mut acc_a, mut acc_b) = (0.0, 0.0, 0.0, 0.0);
                 for sl in &slots {
                     let dl = l_val - sl.sl;
                     let da = a_val - sl.sa;
                     let db = b_val - sl.sb;
-                    let d2 = 0.55 * dl * dl + 2.2 * (da * da + db * db);
+                    let d2 = w_l * dl * dl + w_c * (da * da + db * db);
                     let wj = sl.prior * (-d2 * sl.inv_2sig2).exp() + 1e-12;
 
-                    let base_out_l = (sl.tl + dl * 0.72).clamp(0.03, 0.97);
-                    let out_lj = l_val + (base_out_l - l_val) * l_strength;
-                    let lum_env = 1.0 - ((out_lj - sl.tl).abs() * 1.15).clamp(0.0, 0.55);
-                    let c_mod = 0.78 + 0.22 * (c_val / sl.sc).clamp(0.0, 1.4);
-                    let out_cj = (sl.tc * lum_env * c_mod * i_scale).clamp(0.0, 0.37);
+                    let curve_l = l_safe.powf(sl.gamma);
+                    let add_l = (sl.tl + dl * 0.72).clamp(0.03, 0.97);
+                    let target_lj = add_l * (1.0 - softness) + curve_l * softness;
+                    let out_lj = (l_val + (target_lj - l_val) * l_mix).clamp(0.02, 0.98);
+
+                    let edge_fade = (std::f64::consts::PI * out_lj).sin().max(0.0).powf(edge_pow);
+                    let c_ratio = (c_val / sl.sc).clamp(0.0, 1.55);
+                    let c_mod = c_floor + (1.0 - c_floor) * c_ratio.powf(0.72);
+                    let out_cj = (sl.tc * edge_fade * c_mod * i_scale * soft_c_boost).clamp(0.0, 0.37);
 
                     w_sum += wj;
                     acc_l += wj * out_lj;
@@ -1063,6 +1089,7 @@ pub fn build_recolor_colorways_from_variants(
     input_path: &Path,
     preserve_light_ground: bool,
     color_intensity: u32,
+    recolor_softness: u32,
 ) -> Result<Vec<ColorwaySpec>, String> {
     if variants.is_empty() {
         return Err("리컬러링 시안 목록이 비어 있습니다.".to_string());
@@ -1099,6 +1126,7 @@ pub fn build_recolor_colorways_from_variants(
                 var.mapping_offset,
                 preserve_light_ground,
                 color_intensity,
+                recolor_softness,
                 33,
             )
         };

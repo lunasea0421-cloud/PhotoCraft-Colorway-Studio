@@ -21,6 +21,10 @@ fn default_color_intensity() -> u32 {
     100
 }
 
+fn default_recolor_softness() -> u32 {
+    55
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoCraftStatus {
     pub available: bool,
@@ -59,6 +63,8 @@ pub struct RunJobRequest {
     pub recolor_variants: Vec<RecolorVariantSpec>,
     #[serde(default = "default_color_intensity")]
     pub color_intensity: u32,
+    #[serde(default = "default_recolor_softness")]
+    pub recolor_softness: u32,
     #[serde(default)]
     pub layer_mode: String, // "" | "flatten" | "keep"
     #[serde(default)]
@@ -407,6 +413,17 @@ fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path, workspace_root: &Path) -
                 req.color_intensity, desc
             ));
         }
+        let soft_desc = if req.recolor_softness >= 75 {
+            "수채화·그라데이션 번짐과 원본 어두운 음영/밝은 하이라이트 계조를 최대한 부드럽게 유지하며"
+        } else if req.recolor_softness <= 25 {
+            "색상 영역을 또렷하고 선명하게 구분하여"
+        } else {
+            "경계가 뚝 잘리지 않도록 원본 그라데이션과 음영을 자연스럽게 보존하며"
+        };
+        lines.push(format!(
+            "- 그라데이션 부드러움: {}% ({} 배색해 주세요)",
+            req.recolor_softness, soft_desc
+        ));
     } else if !req.target_colors.is_empty() {
         let palette_desc = req
             .target_colors
@@ -847,20 +864,21 @@ async fn run_preset_direct(
         let vars_clone = req.recolor_variants.clone();
         let preserve_bg = req.preserve_light_ground;
         let intensity = req.color_intensity;
+        let softness = req.recolor_softness;
 
         emit_event(
             &app,
             make_event(
                 "log",
                 Some("analyzing"),
-                format!("원본 다중 색상 클러스터(Oklab K-Means) 분석 및 통합 리컬러링 3D LUT 생성 중... (시안 {}종, 강도 {}%)", vars_clone.len(), intensity),
+                format!("원본 다중 색상 클러스터(Oklab K-Means) 분석 및 통합 리컬러링 3D LUT 생성 중... (시안 {}종, 강도 {}%, 부드러움 {}%)", vars_clone.len(), intensity, softness),
                 None,
                 None,
             ),
         );
 
         let lut_res = tokio::task::spawn_blocking(move || {
-            build_recolor_colorways_from_variants(&vars_clone, &inp_clone, preserve_bg, intensity)
+            build_recolor_colorways_from_variants(&vars_clone, &inp_clone, preserve_bg, intensity, softness)
         })
         .await
         .map_err(|e| format!("통합 리컬러링 3D LUT 생성 스레드 오류: {}", e))
