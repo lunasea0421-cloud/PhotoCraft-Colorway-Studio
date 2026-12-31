@@ -2,7 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const state = {
-  appVersion: "0.1.3",
+  appVersion: "0.1.4",
   workspaceRoot: "",
   presets: null,
   photocraftCliPath: "",
@@ -13,12 +13,16 @@ const state = {
   customInputFile: null,
   selectedInputEntry: null,
   selectedOriginalUrl: null,
+  origLiveImageData: null,
+  origDominantRgb: null,
   customOutputDir: null,
   outputFiles: [],
   recentCreatedPaths: new Set(),
   mode: "ai",
   referencePath: null,
   targetColors: [],
+  colorIntensity: 100,
+  livePreviewIdx: 0,
   isLayeredInput: false,
   layerMode: "keep",
   savedPresets: [],
@@ -101,6 +105,13 @@ const els = {
   btnAddColor: document.getElementById("btnAddColor"),
   btnClearColors: document.getElementById("btnClearColors"),
   targetColorList: document.getElementById("targetColorList"),
+  paletteIntensityBox: document.getElementById("paletteIntensityBox"),
+  colorIntensitySlider: document.getElementById("colorIntensitySlider"),
+  colorIntensityValue: document.getElementById("colorIntensityValue"),
+  btnResetIntensity: document.getElementById("btnResetIntensity"),
+  paletteLivePreviewWrap: document.getElementById("paletteLivePreviewWrap"),
+  livePreviewTabs: document.getElementById("livePreviewTabs"),
+  paletteLiveCanvas: document.getElementById("paletteLiveCanvas"),
   countLockBadge: document.getElementById("countLockBadge"),
   modeToggle: document.getElementById("modeToggle"),
   moodSection: document.getElementById("moodSection"),
@@ -274,6 +285,9 @@ async function loadPreview(filePath, cacheKey = null) {
 function clearSelectedInput(refreshGallery = true) {
   state.selectedInputEntry = null;
   state.selectedOriginalUrl = null;
+  state.origLiveImageData = null;
+  state.origDominantRgb = null;
+  renderPaletteLivePreview();
   state.customInputFile = null;
   state.isLayeredInput = false;
   state.recentCreatedPaths.clear();
@@ -335,6 +349,7 @@ async function applySelectedInput(entry) {
     state.selectedOriginalUrl = url;
     els.originalPreviewBox.innerHTML = `<img src="${url}" alt="${entry.name}" />`;
     els.originalPreviewBox.onclick = () => openLightboxSingle(entry.name, url);
+    loadOrigThumbForLivePreview(url);
   } catch (err) {
     els.originalPreviewBox.innerHTML = `<span class="placeholder">미리보기 실패: ${err}</span>`;
     els.originalPreviewBox.onclick = () => browseInputFile();
@@ -721,6 +736,7 @@ function captureCurrentSettings() {
     market: els.marketSelect.value,
     profile: els.profileSelect.value,
     target_colors: [...state.targetColors],
+    color_intensity: state.colorIntensity,
     count: parseInt(els.countInput.value, 10) || 5,
     layer_mode: state.layerMode,
     output_dir: state.customOutputDir || "",
@@ -784,6 +800,12 @@ function applySettingsSnapshot(snap) {
   } else {
     state.targetColors = [];
   }
+  if (typeof snap.color_intensity === "number" && snap.color_intensity >= 30 && snap.color_intensity <= 200) {
+    state.colorIntensity = Math.round(snap.color_intensity);
+  } else {
+    state.colorIntensity = 100;
+  }
+  updateIntensityDisplay();
   if (typeof snap.count === "number" && snap.count >= 1 && snap.count <= 12) {
     els.countInput.value = String(snap.count);
   }
@@ -844,6 +866,12 @@ function renderTargetColors() {
   const list = state.targetColors;
   els.targetColorList.innerHTML = "";
   els.btnClearColors.classList.toggle("hidden", list.length === 0);
+  if (els.paletteIntensityBox) {
+    els.paletteIntensityBox.classList.toggle("hidden", list.length === 0);
+  }
+  if (state.livePreviewIdx >= list.length) {
+    state.livePreviewIdx = Math.max(0, list.length - 1);
+  }
 
   if (list.length > 0) {
     els.countInput.value = String(list.length);
@@ -854,6 +882,7 @@ function renderTargetColors() {
     els.countLockBadge.classList.add("hidden");
     els.targetColorList.innerHTML = `<span class="placeholder">주 색상을 선택하면 선택한 개수만큼 컬러웨이가 생성됩니다.</span>`;
     syncColorSourceMutex();
+    renderPaletteLivePreview();
     return;
   }
 
@@ -878,6 +907,222 @@ function renderTargetColors() {
     els.targetColorList.appendChild(chip);
   });
   syncColorSourceMutex();
+  updateIntensityDisplay();
+  renderPaletteLivePreview();
+}
+
+// --- Oklch Live Palette Preview (matches Rust colorway_engine.rs formula) ---
+function _srgbToLin(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+function _linToSrgb(c) {
+  const cl = c < 0 ? 0 : c > 1 ? 1 : c;
+  return cl <= 0.0031308 ? 12.92 * cl : Math.min(1, Math.max(0, 1.055 * Math.pow(cl, 1 / 2.4) - 0.055));
+}
+function _rgbToOklab(r, g, b) {
+  const rl = _srgbToLin(r), gl = _srgbToLin(g), bl = _srgbToLin(b);
+  const l = Math.cbrt(Math.max(0, 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl));
+  const m = Math.cbrt(Math.max(0, 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl));
+  const s = Math.cbrt(Math.max(0, 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl));
+  return [
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  ];
+}
+function _oklabToLinRgb(L, a, b) {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  return [
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+  ];
+}
+function _oklchToSrgbGamut(L, C, H) {
+  const cosH = Math.cos(H), sinH = Math.sin(H);
+  let [r, g, b] = _oklabToLinRgb(L, C * cosH, C * sinH);
+  if (r < 0 || r > 1 || g < 0 || g > 1 || b < 0 || b > 1) {
+    let lo = 0, hi = C;
+    for (let k = 0; k < 7; k++) {
+      const mid = 0.5 * (lo + hi);
+      const [rm, gm, bm] = _oklabToLinRgb(L, mid * cosH, mid * sinH);
+      if (rm >= 0 && rm <= 1 && gm >= 0 && gm <= 1 && bm >= 0 && bm <= 1) lo = mid;
+      else hi = mid;
+    }
+    [r, g, b] = _oklabToLinRgb(L, lo * cosH, lo * sinH);
+  }
+  return [_linToSrgb(r), _linToSrgb(g), _linToSrgb(b)];
+}
+function _hexToRgb01(hex) {
+  let s = hex.trim().replace(/^#/, "");
+  if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+  return [parseInt(s.slice(0, 2), 16) / 255, parseInt(s.slice(2, 4), 16) / 255, parseInt(s.slice(4, 6), 16) / 255];
+}
+function _rgbToHsv(r, g, b) {
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === r) h = (((g - b) / d) % 6 + 6) % 6 / 6;
+    else if (max === g) h = ((b - r) / d + 2) / 6;
+    else h = ((r - g) / d + 4) / 6;
+  }
+  return [h, max <= 1e-6 ? 0 : d / max, max];
+}
+
+function loadOrigThumbForLivePreview(url) {
+  if (!url) {
+    state.origLiveImageData = null;
+    state.origDominantRgb = null;
+    renderPaletteLivePreview();
+    return;
+  }
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    const maxW = 280, maxH = 140;
+    const scale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1);
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const off = document.createElement("canvas");
+    off.width = w;
+    off.height = h;
+    const ctx = off.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    state.origLiveImageData = imgData;
+
+    // Extract dominant chromatic cluster (identical 12-bin hue logic to Rust)
+    const binW = new Float64Array(12), binR = new Float64Array(12), binG = new Float64Array(12), binB = new Float64Array(12);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const rf = d[i] / 255, gf = d[i + 1] / 255, bf = d[i + 2] / 255;
+      const [hh, s, v] = _rgbToHsv(rf, gf, bf);
+      if (v >= 0.72 && s <= 0.34) continue;
+      if (s >= 0.16 && v >= 0.06 && v <= 0.95) {
+        const idx = Math.min(11, Math.floor(hh * 12));
+        const wt = s * (0.35 + 0.65 * v);
+        binW[idx] += wt; binR[idx] += rf * wt; binG[idx] += gf * wt; binB[idx] += bf * wt;
+      }
+    }
+    let best = -1, bestW = 1.0;
+    for (let i = 0; i < 12; i++) {
+      if (binW[i] > bestW) { bestW = binW[i]; best = i; }
+    }
+    state.origDominantRgb = best >= 0 ? [binR[best] / bestW, binG[best] / bestW, binB[best] / bestW] : [0.6, 0.4, 0.35];
+    renderPaletteLivePreview();
+  };
+  img.src = url;
+}
+
+function updateIntensityDisplay() {
+  if (!els.colorIntensitySlider || !els.colorIntensityValue) return;
+  const v = state.colorIntensity;
+  els.colorIntensitySlider.value = String(v);
+  let tag = "자연스럽게";
+  if (v <= 55) tag = "매우 연하게";
+  else if (v <= 85) tag = "연하게 · 뮤트";
+  else if (v >= 165) tag = "매우 비비드";
+  else if (v >= 120) tag = "비비드 · 선명";
+  els.colorIntensityValue.textContent = `${v}% · ${tag}`;
+}
+
+let _livePreviewRaf = null;
+function scheduleLivePreview() {
+  if (_livePreviewRaf) return;
+  _livePreviewRaf = requestAnimationFrame(() => {
+    _livePreviewRaf = null;
+    renderPaletteLivePreview();
+  });
+}
+
+function renderPaletteLivePreview() {
+  if (!els.paletteLivePreviewWrap || !els.paletteLiveCanvas) return;
+  const list = state.targetColors;
+  if (!list.length || !state.origLiveImageData || !state.origDominantRgb) {
+    els.paletteLivePreviewWrap.classList.add("hidden");
+    return;
+  }
+  els.paletteLivePreviewWrap.classList.remove("hidden");
+
+  // Render cw tabs
+  els.livePreviewTabs.innerHTML = "";
+  list.forEach((hex, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "live-tab-btn" + (idx === state.livePreviewIdx ? " active" : "");
+    btn.innerHTML = `<span class="live-tab-dot" style="background:${hex}"></span>cw-${idx + 1}`;
+    btn.addEventListener("click", () => {
+      state.livePreviewIdx = idx;
+      renderPaletteLivePreview();
+    });
+    els.livePreviewTabs.appendChild(btn);
+  });
+
+  const targetHex = list[state.livePreviewIdx] || list[0];
+  const intensity = Math.max(0.3, Math.min(2.0, state.colorIntensity / 100));
+  const preserveBg = els.chkPreserveLightGround.checked;
+
+  const [sL, sa, sb] = _rgbToOklab(...state.origDominantRgb);
+  const sC = Math.sqrt(sa * sa + sb * sb);
+  const sH = Math.atan2(sb, sa);
+
+  const [dL, da, db] = _rgbToOklab(..._hexToRgb01(targetHex));
+  const dC = Math.sqrt(da * da + db * db);
+  const dH = Math.atan2(Math.sin(Math.atan2(db, da) - sH), Math.cos(Math.atan2(db, da) - sH));
+
+  const baseCScale = dC < 0.03 ? 0.18 : Math.max(0.45, Math.min(1.32, 1.0 + 0.28 * (dC / Math.max(sC, 0.06) - 1.0)));
+  let cScale, lBlend, gMin, gMax;
+  if (intensity <= 1.0) {
+    cScale = baseCScale * intensity;
+    lBlend = 0.55 * intensity;
+    gMin = 0.82;
+    gMax = 1.22;
+  } else {
+    const t = intensity - 1.0;
+    cScale = baseCScale * (1.0 + 0.95 * t);
+    lBlend = 0.55 + 0.30 * t;
+    gMin = 0.82 - 0.17 * t;
+    gMax = 1.22 + 0.23 * t;
+  }
+  const slC = Math.max(0.15, Math.min(0.85, sL));
+  const dlC = Math.max(0.25, Math.min(0.85, dL));
+  const gamma = Math.max(gMin, Math.min(gMax, Math.log(dlC) / Math.log(slC)));
+
+  const src = state.origLiveImageData;
+  const w = src.width, h = src.height;
+  const canvas = els.paletteLiveCanvas;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  const out = ctx.createImageData(w, h);
+  const sArr = src.data, oArr = out.data;
+
+  for (let i = 0; i < sArr.length; i += 4) {
+    const [L, a, b] = _rgbToOklab(sArr[i] / 255, sArr[i + 1] / 255, sArr[i + 2] / 255);
+    const C = Math.sqrt(a * a + b * b);
+    const H = Math.atan2(b, a);
+    let wt = Math.max(0, Math.min(1, (C - 0.008) / 0.025));
+    if (preserveBg) {
+      const bgL = Math.max(0, Math.min(1, (L - 0.78) / 0.14));
+      const bgC = Math.max(0, Math.min(1, (0.08 - C) / 0.05));
+      wt *= 1 - bgL * bgC;
+    }
+    const outH = H + wt * dH;
+    const outC = C * (1 + wt * (cScale - 1));
+    const targetL = Math.pow(Math.max(0, Math.min(1, L)), gamma);
+    const outL = Math.max(0, Math.min(1, L + wt * lBlend * (targetL - L)));
+    const [or, og, ob] = _oklchToSrgbGamut(outL, outC, outH);
+    oArr[i] = Math.round(or * 255);
+    oArr[i + 1] = Math.round(og * 255);
+    oArr[i + 2] = Math.round(ob * 255);
+    oArr[i + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
 }
 
 let colorPicker = null;
@@ -932,6 +1177,7 @@ async function startJob(customReq = null) {
     extra_prompt: els.extraPrompt.value.trim(),
     reference_image_path: activeSource === "reference" ? state.referencePath : null,
     target_colors: activeSource === "palette" ? [...state.targetColors] : [],
+    color_intensity: state.colorIntensity,
     layer_mode: state.isLayeredInput ? state.layerMode : "",
     preserve_light_ground: els.chkPreserveLightGround.checked,
     clean_existing: els.chkCleanExisting.checked,
@@ -1460,6 +1706,28 @@ els.btnClearColors.addEventListener("click", () => {
   state.targetColors = [];
   renderTargetColors();
   scheduleSaveSettings();
+});
+
+if (els.colorIntensitySlider) {
+  els.colorIntensitySlider.addEventListener("input", () => {
+    state.colorIntensity = parseInt(els.colorIntensitySlider.value, 10) || 100;
+    updateIntensityDisplay();
+    scheduleLivePreview();
+  });
+  els.colorIntensitySlider.addEventListener("change", () => {
+    scheduleSaveSettings();
+  });
+}
+if (els.btnResetIntensity) {
+  els.btnResetIntensity.addEventListener("click", () => {
+    state.colorIntensity = 100;
+    updateIntensityDisplay();
+    renderPaletteLivePreview();
+    scheduleSaveSettings();
+  });
+}
+els.chkPreserveLightGround.addEventListener("change", () => {
+  scheduleLivePreview();
 });
 
 els.btnStart.addEventListener("click", () => startJob());

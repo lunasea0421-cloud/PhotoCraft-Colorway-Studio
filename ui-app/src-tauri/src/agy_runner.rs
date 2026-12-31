@@ -16,6 +16,10 @@ use tokio::sync::Mutex;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+fn default_color_intensity() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoCraftStatus {
     pub available: bool,
@@ -48,6 +52,8 @@ pub struct RunJobRequest {
     pub reference_image_path: Option<String>,
     #[serde(default)]
     pub target_colors: Vec<String>,
+    #[serde(default = "default_color_intensity")]
+    pub color_intensity: u32,
     #[serde(default)]
     pub layer_mode: String, // "" | "flatten" | "keep"
     #[serde(default)]
@@ -364,6 +370,23 @@ fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path, workspace_root: &Path) -
             "- 사용자 지정 주 색상 팔레트 (각 컬러웨이의 주 색상이 아래 HEX 색상에 정확히 맞도록 배색): {}",
             palette_desc
         ));
+        if req.color_intensity != 100 {
+            let desc = if req.color_intensity <= 55 {
+                "매우 연하고 은은한 파스텔·뮤트 톤으로 채도를 크게 낮춰"
+            } else if req.color_intensity <= 85 {
+                "연하고 차분한 뮤트 톤으로 채도를 낮춰"
+            } else if req.color_intensity >= 165 {
+                "매우 비비드하고 선명한 고채도 발색으로"
+            } else if req.color_intensity >= 120 {
+                "비비드하고 선명하게 채도를 높여"
+            } else {
+                "원본 결을 살려 자연스럽게"
+            };
+            lines.push(format!(
+                "- 색상 적용 강도: {}% ({} 표현해 주세요)",
+                req.color_intensity, desc
+            ));
+        }
     }
     if let Some(skill_dir) = resolve_skill_dir(workspace_root) {
         let skill_md = skill_dir.join("SKILL.md");
@@ -769,20 +792,21 @@ async fn run_preset_direct(
         let inp_clone = input_path.clone();
         let targets_clone = req.target_colors.clone();
         let preserve_bg = req.preserve_light_ground;
+        let intensity = req.color_intensity;
 
         emit_event(
             &app,
             make_event(
                 "log",
                 Some("analyzing"),
-                format!("원본 색상 클러스터 분석 및 Oklab 3D LUT 생성 중... (목표 {}종)", targets_clone.len()),
+                format!("원본 색상 클러스터 분석 및 Oklch 3D LUT 생성 중... (목표 {}종, 강도 {}%)", targets_clone.len(), intensity),
                 None,
                 None,
             ),
         );
 
         let lut_res = tokio::task::spawn_blocking(move || {
-            build_lut_colorways_from_targets(&targets_clone, &inp_clone, preserve_bg)
+            build_lut_colorways_from_targets(&targets_clone, &inp_clone, preserve_bg, intensity)
         })
         .await
         .map_err(|e| format!("3D LUT 생성 스레드 오류: {}", e))

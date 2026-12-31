@@ -429,6 +429,7 @@ pub fn build_oklch_target_lut_text(
     src_rgb: (f64, f64, f64),
     dst_rgb: (f64, f64, f64),
     preserve_light_ground: bool,
+    color_intensity: u32,
     size: usize,
 ) -> String {
     let (s_l, s_a, s_b) = rgb01_to_oklab(src_rgb.0, src_rgb.1, src_rgb.2);
@@ -440,16 +441,28 @@ pub fn build_oklch_target_lut_text(
     let d_h_target = d_b.atan2(d_a);
     let dh = (d_h_target - s_h).sin().atan2((d_h_target - s_h).cos());
 
-    let c_scale = if d_c < 0.03 {
+    let intensity = (color_intensity as f64 / 100.0).clamp(0.30, 2.00);
+    let base_c_scale = if d_c < 0.03 {
         0.18
     } else {
         let raw_ratio = d_c / s_c.max(0.06);
         (1.0 + 0.28 * (raw_ratio - 1.0)).clamp(0.45, 1.32)
     };
+    let (c_scale, l_blend, g_min, g_max) = if intensity <= 1.0 {
+        (base_c_scale * intensity, 0.55 * intensity, 0.82, 1.22)
+    } else {
+        let t = intensity - 1.0;
+        (
+            base_c_scale * (1.0 + 0.95 * t),
+            0.55 + 0.30 * t,
+            0.82 - 0.17 * t,
+            1.22 + 0.23 * t,
+        )
+    };
 
     let sl_c = s_l.clamp(0.15, 0.85);
     let dl_c = d_l.clamp(0.25, 0.85);
-    let gamma = (dl_c.ln() / sl_c.ln()).clamp(0.82, 1.22);
+    let gamma = (dl_c.ln() / sl_c.ln()).clamp(g_min, g_max);
 
     let n_total = size * size * size;
     let mut out = String::with_capacity(n_total * 28 + 128);
@@ -478,7 +491,7 @@ pub fn build_oklch_target_lut_text(
                 let out_h = h_val + w * dh;
                 let out_c = c_val * (1.0 + w * (c_scale - 1.0));
                 let target_l = l_val.clamp(0.0, 1.0).powf(gamma);
-                let out_l = (l_val + w * 0.55 * (target_l - l_val)).clamp(0.0, 1.0);
+                let out_l = (l_val + w * l_blend * (target_l - l_val)).clamp(0.0, 1.0);
 
                 let (or, og, ob) = oklch_to_srgb_gamut_mapped(out_l, out_c, out_h);
                 out.push_str(&format!("{:.6} {:.6} {:.6}\n", or, og, ob));
@@ -693,6 +706,7 @@ pub fn build_lut_colorways_from_targets(
     hex_list: &[String],
     input_path: &Path,
     preserve_light_ground: bool,
+    color_intensity: u32,
 ) -> Result<Vec<ColorwaySpec>, String> {
     let (chromatic, _light_anchors) = extract_color_clusters_native(input_path);
     if chromatic.is_empty() {
@@ -707,7 +721,7 @@ pub fn build_lut_colorways_from_targets(
     let mut colorways = Vec::new();
 
     for (i, hex_str) in hex_list.iter().enumerate() {
-        let cube_text = build_oklch_target_lut_text(src_dominant, targets[i], preserve_light_ground, 33);
+        let cube_text = build_oklch_target_lut_text(src_dominant, targets[i], preserve_light_ground, color_intensity, 33);
         let steps = vec![json!({
             "id": "image.adjustments.colorLookup",
             "params": {
@@ -721,7 +735,7 @@ pub fn build_lut_colorways_from_targets(
         })];
 
         colorways.push(ColorwaySpec {
-            name: format!("Target {} (Oklch 3D LUT)", hex_str.to_uppercase()),
+            name: format!("Target {} (Oklch {}%)", hex_str.to_uppercase(), color_intensity),
             steps,
         });
     }
