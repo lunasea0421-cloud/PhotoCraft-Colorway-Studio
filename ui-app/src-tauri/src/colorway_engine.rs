@@ -382,7 +382,7 @@ fn rgb01_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     )
 }
 
-fn oklab_to_rgb01(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
+fn oklab_to_lin_rgb(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
     let l_ = l_val + 0.3963377774 * a_val + 0.2158037573 * b_val;
     let m_ = l_val - 0.1055613458 * a_val - 0.0638541728 * b_val;
     let s_ = l_val - 0.0894841775 * a_val - 1.2914855480 * b_val;
@@ -392,7 +392,100 @@ fn oklab_to_rgb01(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
     let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
     let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
     let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    (r, g, b)
+}
+
+fn oklab_to_rgb01(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
+    let (r, g, b) = oklab_to_lin_rgb(l_val, a_val, b_val);
     (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
+}
+
+/// Hue와 Lightness를 보존하면서 Chroma만 sRGB [0,1] 색역 경계 안으로 이진 탐색 매핑
+fn oklch_to_srgb_gamut_mapped(l_val: f64, c_val: f64, h_val: f64) -> (f64, f64, f64) {
+    let cos_h = h_val.cos();
+    let sin_h = h_val.sin();
+    let (r, g, b) = oklab_to_lin_rgb(l_val, c_val * cos_h, c_val * sin_h);
+    let in_gamut = (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b);
+    if in_gamut {
+        return (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b));
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = c_val;
+    for _ in 0..7 {
+        let mid = 0.5 * (lo + hi);
+        let (rm, gm, bm) = oklab_to_lin_rgb(l_val, mid * cos_h, mid * sin_h);
+        if (0.0..=1.0).contains(&rm) && (0.0..=1.0).contains(&gm) && (0.0..=1.0).contains(&bm) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (rs, gs, bs) = oklab_to_lin_rgb(l_val, lo * cos_h, lo * sin_h);
+    (linear_to_srgb(rs), linear_to_srgb(gs), linear_to_srgb(bs))
+}
+
+/// Oklch 극좌표 3D LUT(.cube) 생성기: 원본 질감·채도·계조를 보존하면서 목표 HEX Hue로 정확히 회전
+pub fn build_oklch_target_lut_text(
+    src_rgb: (f64, f64, f64),
+    dst_rgb: (f64, f64, f64),
+    preserve_light_ground: bool,
+    size: usize,
+) -> String {
+    let (s_l, s_a, s_b) = rgb01_to_oklab(src_rgb.0, src_rgb.1, src_rgb.2);
+    let s_c = (s_a * s_a + s_b * s_b).sqrt();
+    let s_h = s_b.atan2(s_a);
+
+    let (d_l, d_a, d_b) = rgb01_to_oklab(dst_rgb.0, dst_rgb.1, dst_rgb.2);
+    let d_c = (d_a * d_a + d_b * d_b).sqrt();
+    let d_h_target = d_b.atan2(d_a);
+    let dh = (d_h_target - s_h).sin().atan2((d_h_target - s_h).cos());
+
+    let c_scale = if d_c < 0.03 {
+        0.18
+    } else {
+        let raw_ratio = d_c / s_c.max(0.06);
+        (1.0 + 0.28 * (raw_ratio - 1.0)).clamp(0.45, 1.32)
+    };
+
+    let sl_c = s_l.clamp(0.15, 0.85);
+    let dl_c = d_l.clamp(0.25, 0.85);
+    let gamma = (dl_c.ln() / sl_c.ln()).clamp(0.82, 1.22);
+
+    let n_total = size * size * size;
+    let mut out = String::with_capacity(n_total * 28 + 128);
+    out.push_str("TITLE \"PhotoCraft Oklch Smooth Textile LUT\"\n");
+    out.push_str(&format!("LUT_3D_SIZE {}\n", size));
+    out.push_str("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n");
+
+    let denom = (size.saturating_sub(1)).max(1) as f64;
+    for bi in 0..size {
+        let bv = bi as f64 / denom;
+        for gi in 0..size {
+            let gv = gi as f64 / denom;
+            for ri in 0..size {
+                let rv = ri as f64 / denom;
+                let (l_val, a_val, b_val) = rgb01_to_oklab(rv, gv, bv);
+                let c_val = (a_val * a_val + b_val * b_val).sqrt();
+                let h_val = b_val.atan2(a_val);
+
+                let mut w = ((c_val - 0.008) / 0.025).clamp(0.0, 1.0);
+                if preserve_light_ground {
+                    let bg_l = ((l_val - 0.78) / 0.14).clamp(0.0, 1.0);
+                    let bg_c = ((0.08 - c_val) / 0.05).clamp(0.0, 1.0);
+                    w *= 1.0 - (bg_l * bg_c);
+                }
+
+                let out_h = h_val + w * dh;
+                let out_c = c_val * (1.0 + w * (c_scale - 1.0));
+                let target_l = l_val.clamp(0.0, 1.0).powf(gamma);
+                let out_l = (l_val + w * 0.55 * (target_l - l_val)).clamp(0.0, 1.0);
+
+                let (or, og, ob) = oklch_to_srgb_gamut_mapped(out_l, out_c, out_h);
+                out.push_str(&format!("{:.6} {:.6} {:.6}\n", or, og, ob));
+            }
+        }
+    }
+    out
 }
 
 fn parse_hex_rgb01(hex_str: &str) -> Result<(f64, f64, f64), String> {
@@ -595,15 +688,14 @@ pub fn extract_color_clusters_native(input_path: &Path) -> (Vec<(f64, f64, f64)>
     (chromatic, light_anchors)
 }
 
-/// 비-AI(빠른 프리셋) 주 색상 팔레트 모드용: Oklab 3D LUT(colorLookup) 기반 무경계 컬러웨이 생성
+/// 비-AI(빠른 프리셋) 주 색상 팔레트 모드용: Oklch 극좌표 3D LUT(colorLookup) 기반 무경계 컬러웨이 생성
 pub fn build_lut_colorways_from_targets(
     hex_list: &[String],
     input_path: &Path,
     preserve_light_ground: bool,
 ) -> Result<Vec<ColorwaySpec>, String> {
-    let (chromatic, light_anchors) = extract_color_clusters_native(input_path);
+    let (chromatic, _light_anchors) = extract_color_clusters_native(input_path);
     if chromatic.is_empty() {
-        // 무채색/단색 이미지 fallback: 기존 Hue/ColorBalance 방식
         let orig_hsv = analyze_original_dominant_hsv_native(input_path);
         return build_colorways_from_targets(hex_list, orig_hsv, 0);
     }
@@ -611,59 +703,25 @@ pub fn build_lut_colorways_from_targets(
     let parsed_targets: Result<Vec<(f64, f64, f64)>, String> =
         hex_list.iter().map(|h| parse_hex_rgb01(h)).collect();
     let targets = parsed_targets?;
+    let src_dominant = chromatic[0];
     let mut colorways = Vec::new();
 
     for (i, hex_str) in hex_list.iter().enumerate() {
-        let mut mappings = Vec::new();
-        // 1순위 유채색 클러스터 -> 사용자가 지정한 cw-(i+1) 주 색상으로 정밀 매핑
-        mappings.push(LutMapping {
-            src_rgb: chromatic[0],
-            dst_rgb: Some(targets[i]),
-            hue_sigma_deg: 46.0,
-            l_sigma: 0.50,
-            chroma_gate: 0.025,
-        });
-
-        // 2순위 유채색 클러스터가 있고 목표 팔레트가 2개 이상이면 조화 보조색으로 순환 매핑
-        if chromatic.len() >= 2 && targets.len() >= 2 {
-            let sec_target = targets[(i + 1) % targets.len()];
-            mappings.push(LutMapping {
-                src_rgb: chromatic[1],
-                dst_rgb: Some(sec_target),
-                hue_sigma_deg: 36.0,
-                l_sigma: 0.45,
-                chroma_gate: 0.025,
-            });
-        }
-
-        // 밝은 바탕 보호 옵션이 켜져 있으면 베이지/아이보리/화이트 바탕 앵커 보호
-        if preserve_light_ground {
-            for &anchor in &light_anchors {
-                mappings.push(LutMapping {
-                    src_rgb: anchor,
-                    dst_rgb: None,
-                    hue_sigma_deg: 32.0,
-                    l_sigma: 0.25,
-                    chroma_gate: 0.01,
-                });
-            }
-        }
-
-        let cube_text = build_smooth_cube_lut_text(&mappings, 33);
+        let cube_text = build_oklch_target_lut_text(src_dominant, targets[i], preserve_light_ground, 33);
         let steps = vec![json!({
             "id": "image.adjustments.colorLookup",
             "params": {
                 "data": cube_text,
                 "dataEncoding": "text",
                 "lutFormat": "cube",
-                "fileName": format!("preset_target_cw{}.cube", i + 1),
+                "fileName": format!("preset_oklch_cw{}.cube", i + 1),
                 "interpolation": "tetrahedral",
                 "dither": true
             }
         })];
 
         colorways.push(ColorwaySpec {
-            name: format!("Target {} (3D LUT)", hex_str.to_uppercase()),
+            name: format!("Target {} (Oklch 3D LUT)", hex_str.to_uppercase()),
             steps,
         });
     }
@@ -919,7 +977,7 @@ pub async fn inspect_layers_native(
             .call_tool("doc_open", json!({ "path": fname, "approve_high_memory": true }))
             .await?;
         let insp = client.call_tool("doc_inspect", json!({})).await?;
-        let _ = client.call_tool("doc_close", json!({ "force": true })).await;
+        let _ = client.call_tool("doc_close", json!({})).await;
         Ok::<Value, String>(insp)
     }
     .await;

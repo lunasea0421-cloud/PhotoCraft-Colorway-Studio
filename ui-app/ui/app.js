@@ -2,7 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const state = {
-  appVersion: "0.1.2",
+  appVersion: "0.1.3",
   workspaceRoot: "",
   presets: null,
   photocraftCliPath: "",

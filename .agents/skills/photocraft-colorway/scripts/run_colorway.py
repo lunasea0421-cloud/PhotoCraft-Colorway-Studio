@@ -682,7 +682,7 @@ def inspect_document_layers(cli_path: str, input_path: Path) -> dict:
     try:
         client.call_tool("doc_open", {"path": input_path.name, "approve_high_memory": True})
         insp = client.call_tool("doc_inspect", {})
-        client.call_tool("doc_close", {"force": True})
+        client.call_tool("doc_close", {})
     finally:
         client.close()
 
@@ -800,7 +800,7 @@ def _run_tiled_colorway(
             batch_res = tile_client.call_tool("command_batch", {"steps": tile_steps})
             _check_batch_result(batch_res, context=f"{cw_label} tile {t_idx + 1}/{num_tiles}")
             tile_client.call_tool("doc_save", {"path": tile_out_name, "tiffCompression": "none"})
-            tile_client.call_tool("doc_close", {"force": True})
+            tile_client.call_tool("doc_close", {})
 
             with Image.open(tile_out_path) as done_tile:
                 tile_rgb = done_tile.convert("RGB") if done_tile.mode != "RGB" else done_tile
@@ -969,7 +969,7 @@ def main() -> None:
                         flat_src_cache = tmp_dir / "__flat_src.tif"
                         flat_tmp_path.replace(flat_src_cache)
 
-                client.call_tool("doc_close", {"force": True})
+                client.call_tool("doc_close", {})
                 assert tile_client is not None
                 _run_tiled_colorway(
                     flat_src_path=flat_src_cache,
@@ -996,7 +996,7 @@ def main() -> None:
                 batch_res = client.call_tool("command_batch", {"steps": steps_to_run})
                 _check_batch_result(batch_res, context=f"cw-{idx}")
                 client.call_tool("doc_save", save_args)
-                client.call_tool("doc_close", {"force": True})
+                client.call_tool("doc_close", {})
 
             print(f"DONE: {saved_path} | {cw.get('name', '')} ({saved_path.stat().st_size} bytes)")
 

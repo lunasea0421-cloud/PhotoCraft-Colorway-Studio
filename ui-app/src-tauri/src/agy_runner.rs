@@ -918,7 +918,7 @@ async fn run_preset_direct(
                 save_args["tiffLayers"] = json!(true);
             }
             client.call_tool("doc_save", save_args).await?;
-            let _ = client.call_tool("doc_close", json!({ "force": true })).await;
+            client.call_tool("doc_close", json!({})).await?;
 
             let saved_size = std::fs::metadata(&out_full).map(|m| m.len()).unwrap_or(0);
             if saved_size == 0 {
