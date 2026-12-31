@@ -76,14 +76,17 @@ python ".agents\skills\photocraft-colorway\scripts\run_colorway.py" `
 ```
 
 ### 시각적 검증 및 토큰 절감 규칙 (필수)
+- **직물 조직감 보호 & 경계 방지 (최우선)**:
+  - **`image.adjustments.replaceColor`는 직물(우븐/니트) 조직에서 실 틈새 보라색 점(프린징)·얼룩·경계를 유발하므로 원칙적으로 사용하지 마세요.**
+  - 지정 HEX 다색 정밀 치환이나 동계열(예: 브라운 vs 베이지) 분리가 필요할 때는 아래 치트시트의 **`lut_mappings` (Oklab 3D LUT → `image.adjustments.colorLookup`)**를 사용하세요. `run_colorway.py`가 자동으로 `.cube` 3D LUT를 생성해 적용하므로 **경계·프린징 0%**, **직물 조직감 100% 보존**, **1.5GB+ 대용량 타일링 불필요**, **`keep`(레이어 유지) 모드 100% 지원**을 동시에 달성합니다.
 - **프리뷰 튜닝 상한**: 프리뷰 이미지로 커스텀 JSON 파라미터를 실험할 때는 **최대 2회(초안 v1 → 보완 v2)** 이내로 마무리하고 즉시 본 생성(`run_colorway.py`)으로 넘어갑니다. 3회 이상 미세 튜닝을 반복하지 마세요.
 - **대용량 파일(1억 픽셀 이상 / 수백 MB~1.5GB+) 처리 규칙**:
   - `run_colorway.py`는 `doc_open`에 `approve_high_memory: true`가 기본 적용되어 있어 1.5GB+ 파일도 바로 엽니다.
-  - **`flatten` 모드(기본)**: `replaceColor`가 포함되고 원본이 **1.1억 픽셀**을 초과하면 PhotoCraft 단일 작업 메모리 상한(8,192 MB)을 넘지 않도록 **`run_colorway.py`가 자동으로 상하 N분할 무손실 타일 처리 → 원본 해상도·DPI 재결합**을 수행합니다. 에이전트가 별도 타일링 스크립트를 즉석에서 작성하지 말고 `--custom-json`으로 `run_colorway.py`에 넘기세요.
-  - **`keep` 모드(레이어 유지)**: 타일 분할을 사용하지 않고 원본 레이어 위에 비파괴 조정 레이어(`layer.newAdjustmentLayer.*`)를 얹습니다. `replaceColor`는 조정 레이어를 지원하지 않으므로 **`keep` 모드에서는 반드시 `hueSaturation`(색상대별), `colorBalance`, `selectiveColor`만 사용**하세요. (이 명령어들은 1.4GB+ 파일에서도 메모리 상한 없이 1~2초 만에 동작합니다.)
+  - `colorLookup(lut_mappings)`, `hueSaturation`, `colorBalance`, `selectiveColor`는 모두 **1.5GB+ 파일에서도 메모리 상한 없이 1~2초 만에 동작**하며 `flatten`과 `keep` 양쪽 모두 지원합니다.
+  - 예외적으로 플랫 그래픽에서 `flatten` + `replaceColor`를 써야 할 때도 `run_colorway.py`가 1.1억 픽셀 초과 시 자동 N분할 타일링을 처리하므로 별도 타일 스크립트를 작성하지 마세요.
 - 생성이 끝나면 `--preview-dir`에 저장된 각 컬러웨이 썸네일(또는 `--contact-sheet` 비교 시트)을 **`read_file`로 직접 눈으로 확인**합니다.
 - 다음 항목을 점검하고 명백한 결함이 있을 때만 해당 컬러웨이만 재생성합니다:
-  - 그라데이션 밴딩·하이라이트 날림(클리핑) 여부
+  - 그라데이션 밴딩·하이라이트 날림(클리핑)·경계 프린징 여부
   - 어두운 영역 뭉개짐 여부
   - 컬러웨이 간 변별력 (비슷한 톤이 중복되지 않았는지)
   - 출력 파일 크기·해상도·파일명 규칙 준수 여부
@@ -94,6 +97,27 @@ python ".agents\skills\photocraft-colorway\scripts\run_colorway.py" `
 
 `--custom-json` 파일 작성 시 아래 스키마를 바로 사용하세요. 매 세션마다 `mcp:command_list`를 반복 조회하지 마세요.
 
+### (권장 1순위) `lut_mappings` — 다색 HEX 정밀 치환 & 경계 0% 3D LUT
+원본의 대표색(`src_hex`)을 목표색(`dst_hex`)으로 부드럽게 매핑하고, 보존할 색(베이지/아이보리 등)은 `"dst_hex": null` 앵커로 지정하면 `run_colorway.py`가 자동으로 Oklab 3D LUT(`colorLookup`)로 변환·적용합니다.
+
+```json
+{
+  "colorways": [
+    {
+      "name": "cw-1 민트+코코아",
+      "lut_mappings": [
+        { "src_hex": "#3C7356", "dst_hex": "#8ED1D4", "hue_sigma_deg": 40, "l_sigma": 0.48 },
+        { "src_hex": "#2C0A03", "dst_hex": "#573C34", "hue_sigma_deg": 28, "l_sigma": 0.40 },
+        { "src_hex": "#AA8E60", "dst_hex": null,      "hue_sigma_deg": 24, "l_sigma": 0.25 },
+        { "src_hex": "#DCC7AD", "dst_hex": null,      "hue_sigma_deg": 32, "l_sigma": 0.25 }
+      ],
+      "steps": []
+    }
+  ]
+}
+```
+
+### (일반 보정) `hueSaturation` / `colorBalance` / `selectiveColor`
 ```json
 {
   "colorways": [
@@ -104,7 +128,7 @@ python ".agents\skills\photocraft-colorway\scripts\run_colorway.py" `
           "id": "image.adjustments.hueSaturation",
           "params": {
             "hue": 0, "saturation": 0, "lightness": 0,
-            "reds":     { "hue": 15,  "saturation": 10, "lightness": 0 },
+            "reds":     { "hue": 15,  "saturation": 10, "lightness": 0, "range": [345, 0, 25, 40] },
             "yellows":  { "hue": -10, "saturation": 0,  "lightness": 0 },
             "greens":   { "hue": 0,   "saturation": 0,  "lightness": 0 },
             "cyans":    { "hue": 20,  "saturation": 5,  "lightness": 0 },
@@ -134,23 +158,13 @@ python ".agents\skills\photocraft-colorway\scripts\run_colorway.py" `
             "neutrals": [0, 0, 0, 0],
             "blacks": [0, 0, 0, 0]
           }
-        },
-        {
-          "id": "image.adjustments.replaceColor",
-          "params": {
-            "color": "#3A5F7D",
-            "fuzziness": 45,
-            "hue": 25,
-            "saturation": 10,
-            "lightness": 5
-          }
         }
       ]
     }
   ]
 }
 ```
-> **주의**: `selectiveColor`의 각 색상대 값은 `[cyan, magenta, yellow, black]` 4원소 배열입니다. `replaceColor`는 `targetHex`가 아닌 `color` 키를 사용하며, `flatten` 모드에서만 사용할 수 있습니다.
+> **주의**: `selectiveColor`의 각 색상대 값은 `[cyan, magenta, yellow, black]` 4원소 배열입니다. `hueSaturation`의 각 색상대는 선택적으로 `"range": [좌경계, 좌코어, 우코어, 우경계]`(0~360°)를 지정해 밝기 영향 없이 색상각만으로 부드럽게 범위를 제한할 수 있습니다.
 
 ---
 

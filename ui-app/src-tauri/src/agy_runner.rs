@@ -1,5 +1,5 @@
 use crate::colorway_engine::{
-    self, apply_preserve_light_ground, apply_reference_mood, build_colorways_from_targets,
+    self, apply_preserve_light_ground, apply_reference_mood, build_lut_colorways_from_targets,
     expand_colorways, to_adjustment_layer_steps, ColorwaySpec, PhotoCraftMcpClient,
 };
 use crate::presets::load_style_presets;
@@ -372,9 +372,9 @@ fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path, workspace_root: &Path) -
         lines.push(format!("- 실행 스크립트 경로: {}", run_script.display()));
     }
     if req.layer_mode == "keep" {
-        lines.push("- 레이어 처리 방식: 원본 레이어 구조를 유지한 채 조정 레이어(layer.newAdjustmentLayer.*)로 색보정하고 tiffLayers: true로 저장 (`--layer-mode keep`, replaceColor 사용 금지 — 색상대별 hueSaturation/colorBalance/selectiveColor만 사용)".to_string());
+        lines.push("- 레이어 처리 방식: 원본 레이어 구조를 유지한 채 조정 레이어(layer.newAdjustmentLayer.*)로 색보정하고 tiffLayers: true로 저장 (`--layer-mode keep`, replaceColor 사용 금지 — lut_mappings(3D LUT) 또는 색상대별 hueSaturation/colorBalance/selectiveColor 사용)".to_string());
     } else if req.layer_mode == "flatten" {
-        lines.push("- 레이어 처리 방식: 레이어를 병합(layer.flattenImage)하여 단일 레이어 TIFF로 저장 (`--layer-mode flatten`, 대용량 replaceColor는 run_colorway.py가 자동 N분할 타일 처리하므로 별도 타일 스크립트 작성 금지)".to_string());
+        lines.push("- 레이어 처리 방식: 레이어를 병합(layer.flattenImage)하여 단일 레이어 TIFF로 저장 (`--layer-mode flatten`, 직물 경계·프린징 방지를 위해 replaceColor 대신 lut_mappings(Oklab 3D LUT) 우선 사용)".to_string());
     }
     if req.preserve_light_ground {
         lines.push("- 바탕 보호: 흰색/아이보리 등 밝은 바탕의 명도와 색감을 최대한 유지하고 모티브 위주로 색을 변경해 주세요.".to_string());
@@ -767,24 +767,28 @@ async fn run_preset_direct(
     // 2. Resolve colorways list
     let mut colorways: Vec<ColorwaySpec> = if has_targets {
         let inp_clone = input_path.clone();
-        let orig_hsv = tokio::task::spawn_blocking(move || {
-            colorway_engine::analyze_original_dominant_hsv_native(&inp_clone)
-        })
-        .await
-        .unwrap_or((0.0, 0.4, 0.55));
+        let targets_clone = req.target_colors.clone();
+        let preserve_bg = req.preserve_light_ground;
 
         emit_event(
             &app,
             make_event(
                 "log",
                 Some("analyzing"),
-                format!("원본 대표 HSV: H={:.1}°, S={:.2}, V={:.2} | 목표 {}종", orig_hsv.0, orig_hsv.1, orig_hsv.2, req.target_colors.len()),
+                format!("원본 색상 클러스터 분석 및 Oklab 3D LUT 생성 중... (목표 {}종)", targets_clone.len()),
                 None,
                 None,
             ),
         );
 
-        match build_colorways_from_targets(&req.target_colors, orig_hsv, 0) {
+        let lut_res = tokio::task::spawn_blocking(move || {
+            build_lut_colorways_from_targets(&targets_clone, &inp_clone, preserve_bg)
+        })
+        .await
+        .map_err(|e| format!("3D LUT 생성 스레드 오류: {}", e))
+        .and_then(|r| r);
+
+        match lut_res {
             Ok(list) => list,
             Err(e) => {
                 emit_event(&app, make_event("error", Some("error"), e, None, None));

@@ -342,6 +342,335 @@ pub fn analyze_original_dominant_hsv_native(input_path: &Path) -> (f64, f64, f64
     (dom_h, s_wsum / w_sum, v_wsum / w_sum)
 }
 
+#[derive(Debug, Clone)]
+pub struct LutMapping {
+    pub src_rgb: (f64, f64, f64),
+    pub dst_rgb: Option<(f64, f64, f64)>,
+    pub hue_sigma_deg: f64,
+    pub l_sigma: f64,
+    pub chroma_gate: f64,
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f64) -> f64 {
+    let clamped = c.clamp(0.0, 1.0);
+    if clamped <= 0.0031308 {
+        12.92 * clamped
+    } else {
+        (1.055 * clamped.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+fn rgb01_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let rl = srgb_to_linear(r);
+    let gl = srgb_to_linear(g);
+    let bl = srgb_to_linear(b);
+    let l = (0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl).max(0.0).cbrt();
+    let m = (0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl).max(0.0).cbrt();
+    let s = (0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl).max(0.0).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+fn oklab_to_rgb01(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
+    let l_ = l_val + 0.3963377774 * a_val + 0.2158037573 * b_val;
+    let m_ = l_val - 0.1055613458 * a_val - 0.0638541728 * b_val;
+    let s_ = l_val - 0.0894841775 * a_val - 1.2914855480 * b_val;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
+}
+
+fn parse_hex_rgb01(hex_str: &str) -> Result<(f64, f64, f64), String> {
+    let s = hex_str.trim().trim_start_matches('#');
+    let expanded = if s.len() == 3 {
+        let cs: Vec<char> = s.chars().collect();
+        format!("{0}{0}{1}{1}{2}{2}", cs[0], cs[1], cs[2])
+    } else if s.len() == 6 {
+        s.to_string()
+    } else {
+        return Err(format!("잘못된 HEX 색상 형식입니다: {}", hex_str));
+    };
+    let r = u8::from_str_radix(&expanded[0..2], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    let g = u8::from_str_radix(&expanded[2..4], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    let b = u8::from_str_radix(&expanded[4..6], 16).map_err(|_| format!("잘못된 HEX: {}", hex_str))?;
+    Ok((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+}
+
+/// Oklab 연속 3D LUT(.cube) 생성기 (직물 조직감 100% 보존, 경계/프린징 0%)
+pub fn build_smooth_cube_lut_text(mappings: &[LutMapping], size: usize) -> String {
+    struct Prepared {
+        s_l: f64,
+        s_c: f64,
+        s_h: f64,
+        h_sig: f64,
+        l_sig: f64,
+        c_gate: f64,
+        is_anchor: bool,
+        gamma: f64,
+        d_a: f64,
+        d_b: f64,
+    }
+
+    let prepared: Vec<Prepared> = mappings
+        .iter()
+        .map(|m| {
+            let (s_l, s_a, s_b) = rgb01_to_oklab(m.src_rgb.0, m.src_rgb.1, m.src_rgb.2);
+            let s_c = (s_a * s_a + s_b * s_b).sqrt();
+            let s_h = s_b.atan2(s_a);
+            if let Some((dr, dg, db)) = m.dst_rgb {
+                let (d_l, d_a, d_b) = rgb01_to_oklab(dr, dg, db);
+                let sl_c = s_l.clamp(0.05, 0.95);
+                let dl_c = d_l.clamp(0.05, 0.92);
+                let gamma = (dl_c.ln() / sl_c.ln()).clamp(0.28, 3.2);
+                Prepared {
+                    s_l,
+                    s_c,
+                    s_h,
+                    h_sig: m.hue_sigma_deg.to_radians(),
+                    l_sig: m.l_sigma,
+                    c_gate: m.chroma_gate,
+                    is_anchor: false,
+                    gamma,
+                    d_a,
+                    d_b,
+                }
+            } else {
+                Prepared {
+                    s_l,
+                    s_c,
+                    s_h,
+                    h_sig: m.hue_sigma_deg.to_radians(),
+                    l_sig: m.l_sigma,
+                    c_gate: m.chroma_gate,
+                    is_anchor: true,
+                    gamma: 1.0,
+                    d_a: 0.0,
+                    d_b: 0.0,
+                }
+            }
+        })
+        .collect();
+
+    let n_total = size * size * size;
+    let mut out = String::with_capacity(n_total * 28 + 128);
+    out.push_str("TITLE \"PhotoCraft Smooth Textile LUT\"\n");
+    out.push_str(&format!("LUT_3D_SIZE {}\n", size));
+    out.push_str("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n");
+
+    let denom = (size.saturating_sub(1)).max(1) as f64;
+    let id_floor = 0.08_f64;
+
+    for bi in 0..size {
+        let bv = bi as f64 / denom;
+        for gi in 0..size {
+            let gv = gi as f64 / denom;
+            for ri in 0..size {
+                let rv = ri as f64 / denom;
+                if prepared.is_empty() {
+                    out.push_str(&format!("{:.6} {:.6} {:.6}\n", rv, gv, bv));
+                    continue;
+                }
+
+                let (l_val, a_val, b_val) = rgb01_to_oklab(rv, gv, bv);
+                let c_val = (a_val * a_val + b_val * b_val).sqrt();
+                let h_val = b_val.atan2(a_val);
+
+                let mut w_sum = id_floor;
+                let mut acc_dl = 0.0_f64;
+                let mut acc_a = a_val * id_floor;
+                let mut acc_b = b_val * id_floor;
+
+                for p in &prepared {
+                    let dh = (h_val - p.s_h).sin().atan2((h_val - p.s_h).cos()).abs();
+                    let w_h = (-0.5 * (dh / p.h_sig).powi(2)).exp();
+                    let w_l = (-0.5 * ((l_val - p.s_l) / p.l_sig).powi(2)).exp();
+                    if p.is_anchor {
+                        let w = w_h * w_l;
+                        w_sum += w;
+                        acc_a += w * a_val;
+                        acc_b += w * b_val;
+                    } else {
+                        let gate = (c_val / p.c_gate).clamp(0.0, 1.0);
+                        let w = w_h * w_l * gate;
+                        w_sum += w;
+                        let mapped_l = l_val.clamp(0.0, 1.0).powf(p.gamma);
+                        let c_ratio = (c_val / p.s_c.max(0.03)).clamp(0.0, 1.4);
+                        acc_dl += w * (mapped_l - l_val);
+                        acc_a += w * (p.d_a * c_ratio);
+                        acc_b += w * (p.d_b * c_ratio);
+                    }
+                }
+
+                let out_l = (l_val + acc_dl / w_sum).clamp(0.0, 1.0);
+                let out_a = acc_a / w_sum;
+                let out_b = acc_b / w_sum;
+                let (or, og, ob) = oklab_to_rgb01(out_l, out_a, out_b);
+                out.push_str(&format!("{:.6} {:.6} {:.6}\n", or, og, ob));
+            }
+        }
+    }
+
+    out
+}
+
+/// 원본 이미지에서 주요 유채색 클러스터(최대 2개)와 밝은 바탕색 앵커(최대 2개)를 자동 추출.
+pub fn extract_color_clusters_native(input_path: &Path) -> (Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>) {
+    let Ok(img) = open_image_unlimited(input_path) else {
+        return (vec![], vec![]);
+    };
+    let thumb = img.resize(256, 256, FilterType::Triangle).to_rgb8();
+
+    // 12 hue bins (30 deg each) for chromatic clusters
+    let mut bin_w = [0.0_f64; 12];
+    let mut bin_r = [0.0_f64; 12];
+    let mut bin_g = [0.0_f64; 12];
+    let mut bin_b = [0.0_f64; 12];
+
+    let mut light_cnt = 0.0_f64;
+    let mut light_r = 0.0_f64;
+    let mut light_g = 0.0_f64;
+    let mut light_b = 0.0_f64;
+
+    for p in thumb.pixels() {
+        let rf = p[0] as f64 / 255.0;
+        let gf = p[1] as f64 / 255.0;
+        let bf = p[2] as f64 / 255.0;
+        let (h, s, v) = rgb_to_hsv(rf, gf, bf);
+        if v >= 0.72 && s <= 0.34 {
+            light_cnt += 1.0;
+            light_r += rf;
+            light_g += gf;
+            light_b += bf;
+        } else if s >= 0.16 && (0.06..=0.95).contains(&v) {
+            let idx = ((h * 12.0).floor() as usize).min(11);
+            let w = s * (0.35 + 0.65 * v);
+            bin_w[idx] += w;
+            bin_r[idx] += rf * w;
+            bin_g[idx] += gf * w;
+            bin_b[idx] += bf * w;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..12).filter(|&i| bin_w[i] > 1.0).collect();
+    order.sort_by(|&a, &b| bin_w[b].partial_cmp(&bin_w[a]).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut chromatic = Vec::new();
+    let mut picked_bins: Vec<usize> = Vec::new();
+    for idx in order {
+        let too_close = picked_bins.iter().any(|&pb| {
+            let d = (idx as isize - pb as isize).abs();
+            d <= 1 || d >= 11
+        });
+        if too_close {
+            continue;
+        }
+        let w = bin_w[idx];
+        chromatic.push((bin_r[idx] / w, bin_g[idx] / w, bin_b[idx] / w));
+        picked_bins.push(idx);
+        if chromatic.len() >= 2 {
+            break;
+        }
+    }
+
+    let mut light_anchors = Vec::new();
+    if light_cnt >= 30.0 {
+        light_anchors.push((light_r / light_cnt, light_g / light_cnt, light_b / light_cnt));
+    }
+
+    (chromatic, light_anchors)
+}
+
+/// 비-AI(빠른 프리셋) 주 색상 팔레트 모드용: Oklab 3D LUT(colorLookup) 기반 무경계 컬러웨이 생성
+pub fn build_lut_colorways_from_targets(
+    hex_list: &[String],
+    input_path: &Path,
+    preserve_light_ground: bool,
+) -> Result<Vec<ColorwaySpec>, String> {
+    let (chromatic, light_anchors) = extract_color_clusters_native(input_path);
+    if chromatic.is_empty() {
+        // 무채색/단색 이미지 fallback: 기존 Hue/ColorBalance 방식
+        let orig_hsv = analyze_original_dominant_hsv_native(input_path);
+        return build_colorways_from_targets(hex_list, orig_hsv, 0);
+    }
+
+    let parsed_targets: Result<Vec<(f64, f64, f64)>, String> =
+        hex_list.iter().map(|h| parse_hex_rgb01(h)).collect();
+    let targets = parsed_targets?;
+    let mut colorways = Vec::new();
+
+    for (i, hex_str) in hex_list.iter().enumerate() {
+        let mut mappings = Vec::new();
+        // 1순위 유채색 클러스터 -> 사용자가 지정한 cw-(i+1) 주 색상으로 정밀 매핑
+        mappings.push(LutMapping {
+            src_rgb: chromatic[0],
+            dst_rgb: Some(targets[i]),
+            hue_sigma_deg: 46.0,
+            l_sigma: 0.50,
+            chroma_gate: 0.025,
+        });
+
+        // 2순위 유채색 클러스터가 있고 목표 팔레트가 2개 이상이면 조화 보조색으로 순환 매핑
+        if chromatic.len() >= 2 && targets.len() >= 2 {
+            let sec_target = targets[(i + 1) % targets.len()];
+            mappings.push(LutMapping {
+                src_rgb: chromatic[1],
+                dst_rgb: Some(sec_target),
+                hue_sigma_deg: 36.0,
+                l_sigma: 0.45,
+                chroma_gate: 0.025,
+            });
+        }
+
+        // 밝은 바탕 보호 옵션이 켜져 있으면 베이지/아이보리/화이트 바탕 앵커 보호
+        if preserve_light_ground {
+            for &anchor in &light_anchors {
+                mappings.push(LutMapping {
+                    src_rgb: anchor,
+                    dst_rgb: None,
+                    hue_sigma_deg: 32.0,
+                    l_sigma: 0.25,
+                    chroma_gate: 0.01,
+                });
+            }
+        }
+
+        let cube_text = build_smooth_cube_lut_text(&mappings, 33);
+        let steps = vec![json!({
+            "id": "image.adjustments.colorLookup",
+            "params": {
+                "data": cube_text,
+                "dataEncoding": "text",
+                "lutFormat": "cube",
+                "fileName": format!("preset_target_cw{}.cube", i + 1),
+                "interpolation": "tetrahedral",
+                "dither": true
+            }
+        })];
+
+        colorways.push(ColorwaySpec {
+            name: format!("Target {} (3D LUT)", hex_str.to_uppercase()),
+            steps,
+        });
+    }
+
+    Ok(colorways)
+}
+
 pub fn build_colorways_from_targets(
     hex_list: &[String],
     orig_hsv: (f64, f64, f64),

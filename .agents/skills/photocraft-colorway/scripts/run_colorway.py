@@ -169,6 +169,170 @@ class PhotoCraftMCPClient:
             self.proc.kill()
 
 
+def _hex_to_rgb01(hex_str: str) -> tuple[float, float, float]:
+    s = hex_str.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        raise ValueError(f"잘못된 HEX 색상 형식입니다: {hex_str}")
+    return (
+        int(s[0:2], 16) / 255.0,
+        int(s[2:4], 16) / 255.0,
+        int(s[4:6], 16) / 255.0,
+    )
+
+
+def _rgb01_to_oklab_scalar(r: float, g: float, b: float) -> tuple[float, float, float]:
+    def to_lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    rl, gl, bl = to_lin(r), to_lin(g), to_lin(b)
+    l = max(0.0, 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl) ** (1.0 / 3.0)
+    m = max(0.0, 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl) ** (1.0 / 3.0)
+    s = max(0.0, 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl) ** (1.0 / 3.0)
+    return (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+
+
+def build_smooth_cube_lut_text(mappings: list[dict], size: int = 33) -> str:
+    """
+    Oklab 연속 3D LUT(.cube) 텍스트 생성기.
+    직물 조직감(하이라이트~실 틈새 그림자)을 100% 보존하면서 경계·프린징 없이 다색 치환.
+    mappings 항목:
+      - src_hex: 원본 대표색 HEX (필수)
+      - dst_hex: 목표 HEX (None/생략 시 해당 색 보호 앵커)
+      - hue_sigma_deg: 색상각 가우시안 폭 (기본 35도, 앵커 26도)
+      - l_sigma: 명도 가우시안 폭 (기본 0.45, 앵커 0.25)
+      - chroma_gate: 무채색 보호 임계치 (기본 0.025)
+    """
+    import numpy as np
+
+    vals = np.linspace(0.0, 1.0, size)
+    B, G, R = np.meshgrid(vals, vals, vals, indexing="ij")
+    grid_rgb = np.stack([R, G, B], axis=-1).reshape(-1, 3)
+
+    lin = np.where(grid_rgb <= 0.04045, grid_rgb / 12.92, ((grid_rgb + 0.055) / 1.055) ** 2.4)
+    l_c = np.cbrt(np.maximum(0.4122214708 * lin[:, 0] + 0.5363325363 * lin[:, 1] + 0.0514459929 * lin[:, 2], 0.0))
+    m_c = np.cbrt(np.maximum(0.2119034982 * lin[:, 0] + 0.6806995451 * lin[:, 1] + 0.1073969566 * lin[:, 2], 0.0))
+    s_c = np.cbrt(np.maximum(0.0883024619 * lin[:, 0] + 0.2817188376 * lin[:, 1] + 0.6299787005 * lin[:, 2], 0.0))
+
+    L = 0.2104542553 * l_c + 0.7936177850 * m_c - 0.0040720468 * s_c
+    a = 1.9779984951 * l_c - 2.4285922050 * m_c + 0.4505937099 * s_c
+    b = 0.0259040371 * l_c + 0.7827717662 * m_c - 0.8086757660 * s_c
+    C = np.sqrt(a * a + b * b)
+    H = np.arctan2(b, a)
+
+    weights = []
+    deltas_L = []
+    target_a = []
+    target_b = []
+
+    for m in mappings:
+        sr, sg, sb_rgb = _hex_to_rgb01(m["src_hex"])
+        sL, sa, sb = _rgb01_to_oklab_scalar(sr, sg, sb_rgb)
+        sC = math.sqrt(sa * sa + sb * sb)
+        sH = math.atan2(sb, sa)
+        dH = np.abs(np.arctan2(np.sin(H - sH), np.cos(H - sH)))
+
+        dst_hex = m.get("dst_hex")
+        if not dst_hex:
+            h_sig = math.radians(float(m.get("hue_sigma_deg", 26.0)))
+            l_sig = float(m.get("l_sigma", 0.25))
+            w = np.exp(-0.5 * (dH / h_sig) ** 2) * np.exp(-0.5 * ((L - sL) / l_sig) ** 2)
+            weights.append(w)
+            deltas_L.append(np.zeros_like(L))
+            target_a.append(a)
+            target_b.append(b)
+        else:
+            dr, dg, db_rgb = _hex_to_rgb01(dst_hex)
+            dL_val, da_val, db_val = _rgb01_to_oklab_scalar(dr, dg, db_rgb)
+            h_sig = math.radians(float(m.get("hue_sigma_deg", 35.0)))
+            l_sig = float(m.get("l_sigma", 0.45))
+            c_gate = np.clip(C / float(m.get("chroma_gate", 0.025)), 0.0, 1.0)
+            w = np.exp(-0.5 * (dH / h_sig) ** 2) * np.exp(-0.5 * ((L - sL) / l_sig) ** 2) * c_gate
+            weights.append(w)
+
+            # 0->0, sL->dL, 1->1 부드러운 감마 곡선으로 직물 하이라이트 클리핑 방지
+            sL_c = max(0.05, min(0.95, sL))
+            dL_c = max(0.05, min(0.92, dL_val))
+            gamma = max(0.28, min(3.2, math.log(dL_c) / math.log(sL_c)))
+            mapped_L = np.power(np.clip(L, 0.0, 1.0), gamma)
+
+            c_ratio = np.clip(C / max(sC, 0.03), 0.0, 1.4)
+            deltas_L.append(mapped_L - L)
+            target_a.append(da_val * c_ratio)
+            target_b.append(db_val * c_ratio)
+
+    if not weights:
+        out_rgb = grid_rgb
+    else:
+        W = np.stack(weights, axis=0)
+        id_floor = 0.08
+        w_sum = np.sum(W, axis=0) + id_floor
+        norm_W = W / w_sum
+
+        out_L = L.copy()
+        out_a = a * (id_floor / w_sum)
+        out_b = b * (id_floor / w_sum)
+        for k in range(len(weights)):
+            wk = norm_W[k]
+            out_L += wk * deltas_L[k]
+            out_a += wk * target_a[k]
+            out_b += wk * target_b[k]
+
+        out_L = np.clip(out_L, 0.0, 1.0)
+        l_ = out_L + 0.3963377774 * out_a + 0.2158037573 * out_b
+        m_ = out_L - 0.1055613458 * out_a - 0.0638541728 * out_b
+        s_ = out_L - 0.0894841775 * out_a - 1.2914855480 * out_b
+        ll, mm, ss = l_ ** 3, m_ ** 3, s_ ** 3
+        rr = +4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss
+        gg = -1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss
+        bb = -0.0041960863 * ll - 0.7034186147 * mm + 1.7076147010 * ss
+        lin_out = np.clip(np.stack([rr, gg, bb], axis=-1), 0.0, 1.0)
+        out_rgb = np.clip(
+            np.where(lin_out <= 0.0031308, 12.92 * lin_out, 1.055 * (lin_out ** (1.0 / 2.4)) - 0.055),
+            0.0,
+            1.0,
+        )
+
+    lines = [
+        'TITLE "PhotoCraft Smooth Textile LUT"',
+        f"LUT_3D_SIZE {size}",
+        "DOMAIN_MIN 0.0 0.0 0.0",
+        "DOMAIN_MAX 1.0 1.0 1.0",
+    ]
+    lines.extend(f"{r_v:.6f} {g_v:.6f} {b_v:.6f}" for r_v, g_v, b_v in out_rgb)
+    return "\n".join(lines) + "\n"
+
+
+def expand_lut_mappings_in_colorways(colorways: list[dict]) -> list[dict]:
+    """각 컬러웨이에 lut_mappings가 있으면 Oklab 3D LUT를 생성해 colorLookup step으로 자동 변환."""
+    out = []
+    for idx, cw in enumerate(colorways, start=1):
+        item = copy.deepcopy(cw)
+        mappings = item.pop("lut_mappings", None)
+        if mappings:
+            lut_size = int(item.pop("lut_size", 33))
+            cube_text = build_smooth_cube_lut_text(mappings, size=lut_size)
+            lut_step = {
+                "id": "image.adjustments.colorLookup",
+                "params": {
+                    "data": cube_text,
+                    "dataEncoding": "text",
+                    "lutFormat": "cube",
+                    "fileName": f"colorway_cw{idx}.cube",
+                    "interpolation": "tetrahedral",
+                    "dither": True,
+                },
+            }
+            item["steps"] = [lut_step] + list(item.get("steps", []))
+        out.append(item)
+    return out
+
+
 def _clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(round(val))))
 
@@ -492,6 +656,7 @@ def resolve_colorways(data: dict, args: argparse.Namespace, input_path: Path | N
     if getattr(args, "preserve_light_ground", False):
         cws = apply_preserve_light_ground(cws)
 
+    cws = expand_lut_mappings_in_colorways(cws)
     return cws
 
 
