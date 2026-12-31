@@ -342,6 +342,7 @@ pub fn analyze_original_dominant_hsv_native(input_path: &Path) -> (f64, f64, f64
     (dom_h, s_wsum / w_sum, v_wsum / w_sum)
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LutMapping {
     pub src_rgb: (f64, f64, f64),
@@ -395,6 +396,7 @@ fn oklab_to_lin_rgb(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
     (r, g, b)
 }
 
+#[allow(dead_code)]
 fn oklab_to_rgb01(l_val: f64, a_val: f64, b_val: f64) -> (f64, f64, f64) {
     let (r, g, b) = oklab_to_lin_rgb(l_val, a_val, b_val);
     (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
@@ -518,6 +520,7 @@ fn parse_hex_rgb01(hex_str: &str) -> Result<(f64, f64, f64), String> {
 }
 
 /// Oklab 연속 3D LUT(.cube) 생성기 (직물 조직감 100% 보존, 경계/프린징 0%)
+#[allow(dead_code)]
 pub fn build_smooth_cube_lut_text(mappings: &[LutMapping], size: usize) -> String {
     struct Prepared {
         s_l: f64,
@@ -672,7 +675,9 @@ pub fn extract_color_clusters_native(input_path: &Path) -> (Vec<(f64, f64, f64)>
         }
     }
 
-    let mut order: Vec<usize> = (0..12).filter(|&i| bin_w[i] > 1.0).collect();
+    let total_pixels = (thumb.width() as f64) * (thumb.height() as f64);
+    let min_primary_w = (total_pixels * 0.015).max(1.0);
+    let mut order: Vec<usize> = (0..12).filter(|&i| bin_w[i] >= min_primary_w).collect();
     order.sort_by(|&a, &b| bin_w[b].partial_cmp(&bin_w[a]).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut chromatic = Vec::new();
@@ -693,12 +698,441 @@ pub fn extract_color_clusters_native(input_path: &Path) -> (Vec<(f64, f64, f64)>
         }
     }
 
+    // 1차 탐색에서 유채색이 전혀 안 잡힌 경우(예: 파스텔 민트/스카이블루/베이비핑크 원단):
+    // 밝은 바탕 제외 조건을 풀고 s >= 0.06 이상의 파스텔 유채색에서 주 색상을 추출
+    if chromatic.is_empty() {
+        let mut p_w = [0.0_f64; 12];
+        let mut p_r = [0.0_f64; 12];
+        let mut p_g = [0.0_f64; 12];
+        let mut p_b = [0.0_f64; 12];
+        for p in thumb.pixels() {
+            let rf = p[0] as f64 / 255.0;
+            let gf = p[1] as f64 / 255.0;
+            let bf = p[2] as f64 / 255.0;
+            let (h, s, v) = rgb_to_hsv(rf, gf, bf);
+            if s >= 0.06 && (0.06..=0.98).contains(&v) {
+                let idx = ((h * 12.0).floor() as usize).min(11);
+                let w = s * (0.35 + 0.65 * v);
+                p_w[idx] += w;
+                p_r[idx] += rf * w;
+                p_g[idx] += gf * w;
+                p_b[idx] += bf * w;
+            }
+        }
+        let mut p_order: Vec<usize> = (0..12).filter(|&i| p_w[i] > 0.5).collect();
+        p_order.sort_by(|&a, &b| p_w[b].partial_cmp(&p_w[a]).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(&idx) = p_order.first() {
+            let w = p_w[idx];
+            chromatic.push((p_r[idx] / w, p_g[idx] / w, p_b[idx] / w));
+        }
+    }
+
     let mut light_anchors = Vec::new();
     if light_cnt >= 30.0 {
         light_anchors.push((light_r / light_cnt, light_g / light_cnt, light_b / light_cnt));
     }
 
     (chromatic, light_anchors)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecolorVariantSpec {
+    pub colors: Vec<String>,
+    pub ratios: Vec<u32>,
+    #[serde(default)]
+    pub mapping_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OklabCluster {
+    pub l: f64,
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub share: f64,
+}
+
+/// 결정론적 Oklab K-Means++ (64셀 히스토그램 최원거리 초기화 + 10회 반복) — JS 미리보기와 1:1 동일
+pub fn extract_recolor_clusters_native(
+    input_path: &Path,
+    k: usize,
+    preserve_light_ground: bool,
+) -> Vec<OklabCluster> {
+    if k < 2 {
+        return vec![];
+    }
+    let Ok(img) = open_image_unlimited(input_path) else {
+        return vec![];
+    };
+    let thumb = img.resize(160, 160, FilterType::Triangle).to_rgb8();
+    let total_px = (thumb.width() as usize) * (thumb.height() as usize);
+    let stride = (total_px / 8000).max(1);
+
+    let raw = thumb.as_raw();
+    let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(8000);
+    let mut idx = 0usize;
+    while idx < total_px {
+        let base = idx * 3;
+        let (l, a, b) = rgb01_to_oklab(
+            raw[base] as f64 / 255.0,
+            raw[base + 1] as f64 / 255.0,
+            raw[base + 2] as f64 / 255.0,
+        );
+        let c = (a * a + b * b).sqrt();
+        if !(preserve_light_ground && l >= 0.84 && c <= 0.045) {
+            pts.push((l, a, b));
+        }
+        idx += stride;
+    }
+
+    let min_keep = ((total_px as f64 / stride as f64) * 0.1).max(30.0) as usize;
+    if pts.len() < min_keep {
+        pts.clear();
+        let mut idx2 = 0usize;
+        while idx2 < total_px {
+            let base = idx2 * 3;
+            pts.push(rgb01_to_oklab(
+                raw[base] as f64 / 255.0,
+                raw[base + 1] as f64 / 255.0,
+                raw[base + 2] as f64 / 255.0,
+            ));
+            idx2 += stride;
+        }
+    }
+    if pts.is_empty() {
+        return vec![];
+    }
+
+    let mut cell_cnt = [0usize; 64];
+    let mut cell_l = [0.0_f64; 64];
+    let mut cell_a = [0.0_f64; 64];
+    let mut cell_b = [0.0_f64; 64];
+    for &(l, a, b) in &pts {
+        let li = ((l * 4.0).floor() as isize).clamp(0, 3) as usize;
+        let ai = (((a + 0.28) / 0.56 * 4.0).floor() as isize).clamp(0, 3) as usize;
+        let bi = (((b + 0.28) / 0.56 * 4.0).floor() as isize).clamp(0, 3) as usize;
+        let ci = (li << 4) | (ai << 2) | bi;
+        cell_cnt[ci] += 1;
+        cell_l[ci] += l;
+        cell_a[ci] += a;
+        cell_b[ci] += b;
+    }
+
+    let min_cell = ((pts.len() as f64 * 0.004).floor() as usize).max(2);
+    let mut cands: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for ci in 0..64 {
+        if cell_cnt[ci] >= min_cell {
+            let c = cell_cnt[ci] as f64;
+            cands.push((cell_cnt[ci], cell_l[ci] / c, cell_a[ci] / c, cell_b[ci] / c));
+        }
+    }
+    cands.sort_by(|x, y| y.0.cmp(&x.0));
+
+    let mut centers: Vec<[f64; 3]> = Vec::with_capacity(k);
+    if !cands.is_empty() {
+        centers.push([cands[0].1, cands[0].2, cands[0].3]);
+        while centers.len() < k && centers.len() < cands.len() {
+            let mut best_cand: Option<[f64; 3]> = None;
+            let mut best_score = -1.0_f64;
+            for &(cnt, cl, ca, cb) in &cands {
+                let mut min_d = f64::INFINITY;
+                for ct in &centers {
+                    let d2 = 0.55 * (cl - ct[0]).powi(2)
+                        + 2.4 * ((ca - ct[1]).powi(2) + (cb - ct[2]).powi(2));
+                    if d2 < min_d {
+                        min_d = d2;
+                    }
+                }
+                let ch = (ca * ca + cb * cb).sqrt();
+                let score = min_d * (cnt as f64).powf(0.18) * (1.0 + 3.5 * ch);
+                if score > best_score {
+                    best_score = score;
+                    best_cand = Some([cl, ca, cb]);
+                }
+            }
+            if let Some(bc) = best_cand {
+                centers.push(bc);
+            } else {
+                break;
+            }
+        }
+    }
+    while centers.len() < k {
+        let base = centers.first().copied().unwrap_or([0.55, 0.0, 0.0]);
+        let step = ((centers.len() + 1) / 2) as f64;
+        let sign = if centers.len() % 2 == 1 { 0.14 } else { -0.14 };
+        centers.push([
+            (base[0] + sign * step).clamp(0.08, 0.92),
+            base[1] * 0.7,
+            base[2] * 0.7,
+        ]);
+    }
+
+    let mut cnt = vec![0usize; k];
+    let mut sum_l = vec![0.0_f64; k];
+    let mut sum_a = vec![0.0_f64; k];
+    let mut sum_b = vec![0.0_f64; k];
+    for _ in 0..10 {
+        cnt.fill(0);
+        sum_l.fill(0.0);
+        sum_a.fill(0.0);
+        sum_b.fill(0.0);
+        for &(l, a, b) in &pts {
+            let mut best_j = 0usize;
+            let mut best_d = f64::INFINITY;
+            for (j, ct) in centers.iter().enumerate() {
+                let d2 = 0.55 * (l - ct[0]).powi(2)
+                    + 2.2 * ((a - ct[1]).powi(2) + (b - ct[2]).powi(2));
+                if d2 < best_d {
+                    best_d = d2;
+                    best_j = j;
+                }
+            }
+            cnt[best_j] += 1;
+            sum_l[best_j] += l;
+            sum_a[best_j] += a;
+            sum_b[best_j] += b;
+        }
+        for j in 0..k {
+            if cnt[j] > 0 {
+                let c = cnt[j] as f64;
+                centers[j] = [sum_l[j] / c, sum_a[j] / c, sum_b[j] / c];
+            }
+        }
+    }
+
+    let n_pts = pts.len() as f64;
+    let mut clusters: Vec<OklabCluster> = (0..k)
+        .map(|j| {
+            let (l, a, b) = (centers[j][0], centers[j][1], centers[j][2]);
+            OklabCluster {
+                l,
+                a,
+                b,
+                c: (a * a + b * b).sqrt(),
+                share: cnt[j] as f64 / n_pts,
+            }
+        })
+        .collect();
+    clusters.sort_by(|x, y| y.share.partial_cmp(&x.share).unwrap_or(std::cmp::Ordering::Equal));
+    clusters
+}
+
+/// 통합 리컬러링 다중 타깃 Oklab/Oklch 3D LUT(.cube) 생성기 — JS 실시간 미리보기와 100% 동일 공식
+pub fn build_multi_recolor_lut_text(
+    clusters: &[OklabCluster],
+    dst_rgbs: &[(f64, f64, f64)],
+    ratios: &[u32],
+    mapping_offset: usize,
+    preserve_light_ground: bool,
+    color_intensity: u32,
+    size: usize,
+) -> String {
+    let k = clusters.len().min(dst_rgbs.len());
+    let intensity = (color_intensity as f64 / 100.0).clamp(0.30, 2.00);
+    let r_avg = 1.0 / (k.max(1) as f64);
+    let i_scale = if intensity <= 1.0 {
+        intensity
+    } else {
+        1.0 + 0.85 * (intensity - 1.0)
+    };
+    let l_strength = if intensity <= 1.0 {
+        0.50 + 0.50 * intensity
+    } else {
+        1.0
+    };
+
+    let (mut sep_sum, mut sep_cnt) = (0.0_f64, 0usize);
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let c1 = &clusters[i];
+            let c2 = &clusters[j];
+            sep_sum += (0.55 * (c1.l - c2.l).powi(2)
+                + 2.2 * ((c1.a - c2.a).powi(2) + (c1.b - c2.b).powi(2)))
+            .sqrt();
+            sep_cnt += 1;
+        }
+    }
+    let avg_sep = if sep_cnt > 0 {
+        sep_sum / sep_cnt as f64
+    } else {
+        0.20
+    };
+    let base_sigma = (avg_sep * 0.36).clamp(0.042, 0.095);
+
+    struct Slot {
+        sl: f64,
+        sa: f64,
+        sb: f64,
+        sc: f64,
+        tl: f64,
+        tc: f64,
+        cos_h: f64,
+        sin_h: f64,
+        inv_2sig2: f64,
+        prior: f64,
+    }
+
+    let mut slots: Vec<Slot> = Vec::with_capacity(k);
+    for i in 0..k {
+        let sc = &clusters[(i + mapping_offset) % k];
+        let (tl, ta, tb) = rgb01_to_oklab(dst_rgbs[i].0, dst_rgbs[i].1, dst_rgbs[i].2);
+        let tc = (ta * ta + tb * tb).sqrt();
+        let th = tb.atan2(ta);
+        let r_k = (ratios.get(i).copied().unwrap_or(10) as f64 / 100.0).max(0.05);
+        let ratio_rel = (r_k / r_avg).clamp(0.18, 2.8);
+        let sigma = base_sigma * (0.76 + 0.38 * ratio_rel.sqrt());
+        let inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+        let prior = ratio_rel.powf(0.72);
+        slots.push(Slot {
+            sl: sc.l,
+            sa: sc.a,
+            sb: sc.b,
+            sc: sc.c.max(0.04),
+            tl,
+            tc,
+            cos_h: th.cos(),
+            sin_h: th.sin(),
+            inv_2sig2,
+            prior,
+        });
+    }
+
+    let n_total = size * size * size;
+    let mut out = String::with_capacity(n_total * 28 + 128);
+    out.push_str("TITLE \"PhotoCraft Multi-Color Recolor Oklch LUT\"\n");
+    out.push_str(&format!("LUT_3D_SIZE {}\n", size));
+    out.push_str("DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n");
+
+    let denom = (size.saturating_sub(1)).max(1) as f64;
+    for bi in 0..size {
+        let bv = bi as f64 / denom;
+        for gi in 0..size {
+            let gv = gi as f64 / denom;
+            for ri in 0..size {
+                let rv = ri as f64 / denom;
+                let (l_val, a_val, b_val) = rgb01_to_oklab(rv, gv, bv);
+                let c_val = (a_val * a_val + b_val * b_val).sqrt();
+
+                let (mut w_sum, mut acc_l, mut acc_a, mut acc_b) = (0.0, 0.0, 0.0, 0.0);
+                for sl in &slots {
+                    let dl = l_val - sl.sl;
+                    let da = a_val - sl.sa;
+                    let db = b_val - sl.sb;
+                    let d2 = 0.55 * dl * dl + 2.2 * (da * da + db * db);
+                    let wj = sl.prior * (-d2 * sl.inv_2sig2).exp() + 1e-12;
+
+                    let base_out_l = (sl.tl + dl * 0.72).clamp(0.03, 0.97);
+                    let out_lj = l_val + (base_out_l - l_val) * l_strength;
+                    let lum_env = 1.0 - ((out_lj - sl.tl).abs() * 1.15).clamp(0.0, 0.55);
+                    let c_mod = 0.78 + 0.22 * (c_val / sl.sc).clamp(0.0, 1.4);
+                    let out_cj = (sl.tc * lum_env * c_mod * i_scale).clamp(0.0, 0.37);
+
+                    w_sum += wj;
+                    acc_l += wj * out_lj;
+                    acc_a += wj * (out_cj * sl.cos_h);
+                    acc_b += wj * (out_cj * sl.sin_h);
+                }
+
+                let mut mix_l = acc_l / w_sum;
+                let mut mix_a = acc_a / w_sum;
+                let mut mix_b = acc_b / w_sum;
+
+                if preserve_light_ground {
+                    let bg_l = ((l_val - 0.78) / 0.14).clamp(0.0, 1.0);
+                    let bg_c = ((0.08 - c_val) / 0.05).clamp(0.0, 1.0);
+                    let bg_mask = bg_l * bg_c;
+                    mix_l = mix_l * (1.0 - bg_mask) + l_val * bg_mask;
+                    mix_a = mix_a * (1.0 - bg_mask) + a_val * bg_mask;
+                    mix_b = mix_b * (1.0 - bg_mask) + b_val * bg_mask;
+                }
+
+                let mix_c = (mix_a * mix_a + mix_b * mix_b).sqrt();
+                let mix_h = mix_b.atan2(mix_a);
+                let (or, og, ob) = oklch_to_srgb_gamut_mapped(mix_l, mix_c, mix_h);
+                out.push_str(&format!("{:.6} {:.6} {:.6}\n", or, og, ob));
+            }
+        }
+    }
+    out
+}
+
+/// 통합 리컬러링 시안 리스트를 Oklch 다중 클러스터 3D LUT 스텝으로 변환
+pub fn build_recolor_colorways_from_variants(
+    variants: &[RecolorVariantSpec],
+    input_path: &Path,
+    preserve_light_ground: bool,
+    color_intensity: u32,
+) -> Result<Vec<ColorwaySpec>, String> {
+    if variants.is_empty() {
+        return Err("리컬러링 시안 목록이 비어 있습니다.".to_string());
+    }
+
+    let mut cluster_cache: std::collections::HashMap<usize, Vec<OklabCluster>> =
+        std::collections::HashMap::new();
+    let mut colorways = Vec::with_capacity(variants.len());
+
+    for (idx, var) in variants.iter().enumerate() {
+        if var.colors.is_empty() {
+            continue;
+        }
+        let parsed: Result<Vec<(f64, f64, f64)>, String> =
+            var.colors.iter().map(|h| parse_hex_rgb01(h)).collect();
+        let dst_rgbs = parsed?;
+        let k = dst_rgbs.len();
+
+        let cube_text = if k == 1 {
+            let (chromatic, _) = extract_color_clusters_native(input_path);
+            let src = chromatic.first().copied().unwrap_or((0.6, 0.4, 0.35));
+            build_oklch_target_lut_text(src, dst_rgbs[0], preserve_light_ground, color_intensity, 33)
+        } else {
+            let clusters = cluster_cache
+                .entry(k)
+                .or_insert_with(|| extract_recolor_clusters_native(input_path, k, preserve_light_ground));
+            if clusters.len() < k {
+                return Err(format!("원본 이미지에서 {}개 색상 영역을 추출하지 못했습니다.", k));
+            }
+            build_multi_recolor_lut_text(
+                clusters,
+                &dst_rgbs,
+                &var.ratios,
+                var.mapping_offset,
+                preserve_light_ground,
+                color_intensity,
+                33,
+            )
+        };
+
+        let combo_label = var
+            .colors
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let pct = var.ratios.get(i).copied().unwrap_or(0);
+                format!("{}({}%)", h.to_uppercase(), pct)
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+
+        let steps = vec![json!({
+            "id": "image.adjustments.colorLookup",
+            "params": {
+                "data": cube_text,
+                "dataEncoding": "text",
+                "lutFormat": "cube",
+                "fileName": format!("recolor_oklch_cw{}.cube", idx + 1),
+                "interpolation": "tetrahedral",
+                "dither": true
+            }
+        })];
+
+        colorways.push(ColorwaySpec {
+            name: format!("Recolor [{}] (Oklch {}%)", combo_label, color_intensity),
+            steps,
+        });
+    }
+
+    Ok(colorways)
 }
 
 /// 비-AI(빠른 프리셋) 주 색상 팔레트 모드용: Oklch 극좌표 3D LUT(colorLookup) 기반 무경계 컬러웨이 생성

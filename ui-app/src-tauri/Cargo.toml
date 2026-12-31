@@ -1,6 +1,6 @@
 [package]
 name = "photocraft-colorway-studio"
-version = "0.1.4"
+version = "0.1.5"
 description = "PhotoCraft Colorway Studio - Rust + Antigravity CLI Desktop UI"
 edition = "2021"
 

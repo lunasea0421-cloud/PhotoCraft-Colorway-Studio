@@ -2,7 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const state = {
-  appVersion: "0.1.4",
+  appVersion: "0.1.5",
   workspaceRoot: "",
   presets: null,
   photocraftCliPath: "",
@@ -15,12 +15,26 @@ const state = {
   selectedOriginalUrl: null,
   origLiveImageData: null,
   origDominantRgb: null,
+  origRecolorClustersCache: null,
   customOutputDir: null,
   outputFiles: [],
   recentCreatedPaths: new Set(),
   mode: "ai",
   referencePath: null,
   targetColors: [],
+  paletteMode: "individual", // "individual" | "recolor"
+  recolorMainColor: "",
+  recolorLockMain: true,
+  recolorSets: [], // [{ colors: ["#85CED1", "#F8C4C9", "#573C34"], mappingOffset: 0 }]
+  recolorRatiosByK: {
+    2: [70, 30],
+    3: [60, 30, 10],
+    4: [50, 25, 15, 10],
+    5: [45, 22, 15, 10, 8],
+  },
+  activeRecolorSetIdx: 0,
+  colorPickerContext: null, // null | { type: "main" } | { type: "slot", setIdx, slotIdx } | { type: "addSlot", setIdx }
+  dragPayload: null,
   colorIntensity: 100,
   livePreviewIdx: 0,
   isLayeredInput: false,
@@ -102,15 +116,29 @@ const els = {
   btnClearRef: document.getElementById("btnClearRef"),
   paletteSection: document.getElementById("paletteSection"),
   paletteMutexBadge: document.getElementById("paletteMutexBadge"),
+  paletteModeToggle: document.getElementById("paletteModeToggle"),
   btnAddColor: document.getElementById("btnAddColor"),
   btnClearColors: document.getElementById("btnClearColors"),
   targetColorList: document.getElementById("targetColorList"),
+  recolorConfigBox: document.getElementById("recolorConfigBox"),
+  recolorMainDropSlot: document.getElementById("recolorMainDropSlot"),
+  recolorMainSlotView: document.getElementById("recolorMainSlotView"),
+  btnLockMainColor: document.getElementById("btnLockMainColor"),
+  btnAddRecolorSet: document.getElementById("btnAddRecolorSet"),
+  btnAutoCrossSets: document.getElementById("btnAutoCrossSets"),
+  btnAutoRotateSet: document.getElementById("btnAutoRotateSet"),
+  recolorSetsList: document.getElementById("recolorSetsList"),
+  recolorPresetBtns: document.getElementById("recolorPresetBtns"),
+  btnShuffleMapping: document.getElementById("btnShuffleMapping"),
+  recolorRatioBar: document.getElementById("recolorRatioBar"),
+  recolorMappingHints: document.getElementById("recolorMappingHints"),
   paletteIntensityBox: document.getElementById("paletteIntensityBox"),
   colorIntensitySlider: document.getElementById("colorIntensitySlider"),
   colorIntensityValue: document.getElementById("colorIntensityValue"),
   btnResetIntensity: document.getElementById("btnResetIntensity"),
   paletteLivePreviewWrap: document.getElementById("paletteLivePreviewWrap"),
   livePreviewTabs: document.getElementById("livePreviewTabs"),
+  livePreviewSubinfo: document.getElementById("livePreviewSubinfo"),
   paletteLiveCanvas: document.getElementById("paletteLiveCanvas"),
   countLockBadge: document.getElementById("countLockBadge"),
   modeToggle: document.getElementById("modeToggle"),
@@ -636,7 +664,8 @@ function closeRefineModal() {
 }
 
 function getActiveColorSource() {
-  if (state.targetColors.length > 0) return "palette";
+  const hasRecolorSets = state.paletteMode === "recolor" && state.recolorSets.some((s) => s.colors && s.colors.length > 0);
+  if (state.targetColors.length > 0 || hasRecolorSets) return "palette";
   if (state.referencePath) return "reference";
   const hasMarket = !!els.marketSelect.value;
   const hasProfile = !!els.profileSelect.value && els.profileSelect.value !== "auto";
@@ -736,6 +765,14 @@ function captureCurrentSettings() {
     market: els.marketSelect.value,
     profile: els.profileSelect.value,
     target_colors: [...state.targetColors],
+    palette_mode: state.paletteMode,
+    recolor_main_color: state.recolorMainColor,
+    recolor_lock_main: state.recolorLockMain,
+    recolor_sets: state.recolorSets.map((s) => ({
+      colors: [...s.colors],
+      mappingOffset: s.mappingOffset || 0,
+    })),
+    recolor_ratios_by_k: JSON.parse(JSON.stringify(state.recolorRatiosByK)),
     color_intensity: state.colorIntensity,
     count: parseInt(els.countInput.value, 10) || 5,
     layer_mode: state.layerMode,
@@ -800,6 +837,34 @@ function applySettingsSnapshot(snap) {
   } else {
     state.targetColors = [];
   }
+  state.paletteMode = snap.palette_mode === "recolor" ? "recolor" : "individual";
+  state.recolorLockMain = typeof snap.recolor_lock_main === "boolean" ? snap.recolor_lock_main : true;
+  state.recolorMainColor = typeof snap.recolor_main_color === "string" ? snap.recolor_main_color.trim() : "";
+  if (Array.isArray(snap.recolor_sets)) {
+    state.recolorSets = snap.recolor_sets
+      .filter((s) => s && Array.isArray(s.colors))
+      .map((s) => ({
+        colors: s.colors.filter((c) => typeof c === "string" && c.trim()).slice(0, 5),
+        mappingOffset: Math.max(0, Math.round(Number(s.mappingOffset) || 0)),
+      }))
+      .slice(0, 12);
+  } else {
+    state.recolorSets = [];
+  }
+  if (snap.recolor_ratios_by_k && typeof snap.recolor_ratios_by_k === "object") {
+    for (const k of [2, 3, 4, 5]) {
+      const arr = snap.recolor_ratios_by_k[k] || snap.recolor_ratios_by_k[String(k)];
+      if (Array.isArray(arr) && arr.length === k) {
+        state.recolorRatiosByK[k] = arr.map((n) => Math.max(5, Math.round(Number(n) || 10)));
+      }
+    }
+  }
+  state.activeRecolorSetIdx = 0;
+  if (els.paletteModeToggle) {
+    els.paletteModeToggle.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.paletteMode === state.paletteMode);
+    });
+  }
   if (typeof snap.color_intensity === "number" && snap.color_intensity >= 30 && snap.color_intensity <= 200) {
     state.colorIntensity = Math.round(snap.color_intensity);
   } else {
@@ -862,51 +927,624 @@ function closeSavePresetModal() {
   els.savePresetModal.classList.add("hidden");
 }
 
-function renderTargetColors() {
-  const list = state.targetColors;
-  els.targetColorList.innerHTML = "";
-  els.btnClearColors.classList.toggle("hidden", list.length === 0);
-  if (els.paletteIntensityBox) {
-    els.paletteIntensityBox.classList.toggle("hidden", list.length === 0);
+function defaultRatiosForK(k, preset = "golden") {
+  if (k <= 1) return [100];
+  if (preset === "even") {
+    const base = Math.floor(100 / k);
+    const arr = Array(k).fill(base);
+    arr[0] += 100 - base * k;
+    return arr;
   }
-  if (state.livePreviewIdx >= list.length) {
-    state.livePreviewIdx = Math.max(0, list.length - 1);
+  if (preset === "hero") {
+    if (k === 2) return [75, 25];
+    if (k === 3) return [70, 20, 10];
+    if (k === 4) return [60, 20, 12, 8];
+    return [55, 18, 12, 9, 6];
+  }
+  // golden (default)
+  if (k === 2) return [70, 30];
+  if (k === 3) return [60, 30, 10];
+  if (k === 4) return [50, 25, 15, 10];
+  return [45, 22, 15, 10, 8];
+}
+
+function getRatiosForK(k) {
+  if (k <= 1) return [100];
+  const ck = Math.max(2, Math.min(5, k));
+  let arr = state.recolorRatiosByK[ck];
+  if (!Array.isArray(arr) || arr.length !== ck) {
+    arr = defaultRatiosForK(ck, "golden");
+    state.recolorRatiosByK[ck] = arr;
+    return arr;
+  }
+  const clamped = arr.map((v) => Math.max(5, Math.round(Number(v) || 10)));
+  const sum = clamped.reduce((a, b) => a + b, 0);
+  if (sum !== 100) {
+    const scaled = clamped.map((v) => Math.max(5, Math.round((v * 100) / sum)));
+    const diff = 100 - scaled.reduce((a, b) => a + b, 0);
+    scaled[0] = Math.max(5, scaled[0] + diff);
+    state.recolorRatiosByK[ck] = scaled;
+    return scaled;
+  }
+  state.recolorRatiosByK[ck] = clamped;
+  return clamped;
+}
+
+function addColorToPoolIfMissing(hex) {
+  const norm = hex.trim().toUpperCase();
+  if (!norm) return;
+  if (!state.targetColors.some((c) => c.toUpperCase() === norm) && state.targetColors.length < 12) {
+    state.targetColors.push(norm);
+  }
+}
+
+function ensureInitialRecolorSets() {
+  if (state.paletteMode !== "recolor") return;
+  if (!state.recolorMainColor && state.targetColors.length > 0) {
+    state.recolorMainColor = state.targetColors[0];
+  }
+  if (state.recolorSets.length === 0 && state.targetColors.length > 0) {
+    const main = state.recolorMainColor || state.targetColors[0];
+    const subs = state.targetColors.filter((c) => c.toUpperCase() !== main.toUpperCase());
+    if (subs.length >= 4) {
+      // Auto-pair initial sets cleanly if user already picked 5+ colors before switching
+      for (let i = 0; i < subs.length && state.recolorSets.length < 6; i += 2) {
+        const pair = subs.slice(i, i + 2);
+        state.recolorSets.push({ colors: [main, ...pair], mappingOffset: 0 });
+      }
+    } else {
+      state.recolorSets.push({
+        colors: [main, ...subs.slice(0, 2)],
+        mappingOffset: 0,
+      });
+    }
+    state.activeRecolorSetIdx = 0;
+  }
+  syncMainColorToSets();
+}
+
+function syncMainColorToSets() {
+  if (!state.recolorLockMain || !state.recolorMainColor) return;
+  for (const s of state.recolorSets) {
+    if (s.colors.length === 0) {
+      s.colors.push(state.recolorMainColor);
+    } else {
+      s.colors[0] = state.recolorMainColor;
+    }
+  }
+}
+
+function _combinations(arr, r) {
+  const res = [];
+  if (r === 0) return [[]];
+  if (r > arr.length) return res;
+  const helper = (start, cur) => {
+    if (cur.length === r) {
+      res.push([...cur]);
+      return;
+    }
+    for (let i = start; i <= arr.length - (r - cur.length); i++) {
+      cur.push(arr[i]);
+      helper(i + 1, cur);
+      cur.pop();
+    }
+  };
+  helper(0, []);
+  return res;
+}
+
+function buildRecolorVariants() {
+  if (state.paletteMode !== "recolor") return [];
+  ensureInitialRecolorSets();
+  return state.recolorSets
+    .filter((s) => Array.isArray(s.colors) && s.colors.length > 0)
+    .map((s) => {
+      const cols = s.colors.slice(0, 5);
+      const ratios = [...getRatiosForK(cols.length)];
+      return {
+        colors: cols,
+        ratios,
+        mapping_offset: (s.mappingOffset || 0) % Math.max(1, cols.length),
+      };
+    });
+}
+
+function _contrastTextColor(hex) {
+  const [r, g, b] = _hexToRgb01(hex);
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  return lum > 0.56 ? "#0f172a" : "#f8fafc";
+}
+
+function _rgb01ToHex(r, g, b) {
+  const toHex = (x) => Math.max(0, Math.min(255, Math.round(x * 255))).toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+function _roleNameForSlot(slotIdx, totalLen) {
+  if (slotIdx === 0) return "메인";
+  if (totalLen >= 3 && slotIdx === totalLen - 1) return "포인트";
+  return totalLen >= 4 ? `서브${slotIdx}` : "서브";
+}
+
+function _startPointerColorDrag(e, sourceEl, payload) {
+  if (e.button !== 0) return;
+  if (e.target && e.target.closest("button")) return;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  let started = false;
+  let ghost = null;
+  let activeDropEl = null;
+
+  const clearHover = () => {
+    if (activeDropEl) {
+      activeDropEl.classList.remove("drag-over");
+      activeDropEl = null;
+    }
+  };
+
+  const findDropTarget = (x, y) => {
+    const el = document.elementFromPoint(x, y);
+    if (!el) return null;
+    return el.closest("[data-drop-kind]");
+  };
+
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    if (!started) {
+      if (dx * dx + dy * dy < 25) return; // 5px threshold so normal clicks still open picker
+      started = true;
+      sourceEl.classList.add("dragging-source");
+      document.body.classList.add("is-color-dragging");
+      ghost = document.createElement("div");
+      ghost.className = "drag-ghost-chip";
+      ghost.innerHTML = `<span class="swatch-dot" style="background:${payload.hex}"></span><span>${payload.hex}</span>`;
+      document.body.appendChild(ghost);
+    }
+    if (ghost) {
+      ghost.style.left = `${ev.clientX}px`;
+      ghost.style.top = `${ev.clientY}px`;
+    }
+    const target = findDropTarget(ev.clientX, ev.clientY);
+    if (target !== activeDropEl) {
+      clearHover();
+      if (target) {
+        activeDropEl = target;
+        activeDropEl.classList.add("drag-over");
+      }
+    }
+  };
+
+  const onUp = (ev) => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
+    if (ghost) {
+      ghost.remove();
+      ghost = null;
+    }
+    sourceEl.classList.remove("dragging-source");
+    document.body.classList.remove("is-color-dragging");
+    const droppedEl = started ? findDropTarget(ev.clientX, ev.clientY) : null;
+    clearHover();
+
+    if (started) {
+      state._justFinishedDrag = true;
+      setTimeout(() => {
+        state._justFinishedDrag = false;
+      }, 120);
+      if (droppedEl) {
+        const kind = droppedEl.dataset.dropKind;
+        if (kind === "main") {
+          applyDropToMain(payload);
+        } else if (kind === "slot") {
+          applyDropToSlot(parseInt(droppedEl.dataset.setIdx, 10), parseInt(droppedEl.dataset.slotIdx, 10), payload);
+        } else if (kind === "addSlot" || kind === "card") {
+          applyDropAddToSet(parseInt(droppedEl.dataset.setIdx, 10), payload);
+        }
+      }
+    }
+  };
+
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
+}
+
+function applyDropToMain(payload) {
+  if (!payload || !payload.hex) return;
+  const oldMain = state.recolorMainColor;
+  if (payload.source === "slot" && payload.slotIdx > 0 && state.recolorLockMain && oldMain) {
+    const srcSet = state.recolorSets[payload.setIdx];
+    if (srcSet) {
+      srcSet.colors[payload.slotIdx] = oldMain;
+    }
+  }
+  state.recolorMainColor = payload.hex;
+  addColorToPoolIfMissing(payload.hex);
+  syncMainColorToSets();
+  renderTargetColors();
+  scheduleSaveSettings();
+}
+
+function applyDropToSlot(targetSetIdx, targetSlotIdx, payload) {
+  if (!payload || !payload.hex) return;
+  const dstSet = state.recolorSets[targetSetIdx];
+  if (!dstSet) return;
+
+  if (payload.source === "slot" && payload.setIdx === targetSetIdx) {
+    // Swap two slots inside the same variant card
+    if (payload.slotIdx === targetSlotIdx) return;
+    const tmp = dstSet.colors[targetSlotIdx];
+    dstSet.colors[targetSlotIdx] = dstSet.colors[payload.slotIdx];
+    dstSet.colors[payload.slotIdx] = tmp;
+    if ((targetSlotIdx === 0 || payload.slotIdx === 0) && state.recolorLockMain) {
+      state.recolorMainColor = dstSet.colors[0];
+      syncMainColorToSets();
+    }
+  } else {
+    dstSet.colors[targetSlotIdx] = payload.hex;
+    addColorToPoolIfMissing(payload.hex);
+    if (targetSlotIdx === 0 && state.recolorLockMain) {
+      state.recolorMainColor = payload.hex;
+      syncMainColorToSets();
+    }
+  }
+  state.activeRecolorSetIdx = targetSetIdx;
+  state.livePreviewIdx = targetSetIdx;
+  renderTargetColors();
+  scheduleSaveSettings();
+}
+
+function applyDropAddToSet(targetSetIdx, payload) {
+  if (!payload || !payload.hex) return;
+  const dstSet = state.recolorSets[targetSetIdx];
+  if (!dstSet) return;
+  if (dstSet.colors.length >= 5) {
+    appendLog("[안내] 한 시안에는 최대 5색까지 배치할 수 있습니다.");
+    return;
+  }
+  dstSet.colors.push(payload.hex);
+  addColorToPoolIfMissing(payload.hex);
+  if (dstSet.colors.length === 1 && state.recolorLockMain) {
+    state.recolorMainColor = payload.hex;
+    syncMainColorToSets();
+  }
+  state.activeRecolorSetIdx = targetSetIdx;
+  state.livePreviewIdx = targetSetIdx;
+  renderTargetColors();
+  scheduleSaveSettings();
+}
+
+function renderRecolorSetsBoard() {
+  if (!els.recolorSetsList) return;
+  // Main drop slot view
+  if (els.recolorMainSlotView) {
+    if (state.recolorMainColor) {
+      els.recolorMainSlotView.innerHTML = `<span class="swatch-dot" style="background:${state.recolorMainColor}"></span><span>${state.recolorMainColor}</span>`;
+    } else {
+      els.recolorMainSlotView.textContent = "색을 드래그 또는 클릭";
+    }
+  }
+  if (els.btnLockMainColor) {
+    els.btnLockMainColor.classList.toggle("active", state.recolorLockMain);
+    els.btnLockMainColor.textContent = state.recolorLockMain ? "🔒 메인 고정 ON" : "🔓 메인 고정 OFF";
   }
 
-  if (list.length > 0) {
+  if (state.activeRecolorSetIdx >= state.recolorSets.length) {
+    state.activeRecolorSetIdx = Math.max(0, state.recolorSets.length - 1);
+  }
+  state.livePreviewIdx = state.activeRecolorSetIdx;
+
+  els.recolorSetsList.innerHTML = "";
+  if (state.recolorSets.length === 0) {
+    els.recolorSetsList.innerHTML = `<div class="placeholder" style="font-size:11px;padding:4px 2px;">[+ 시안 추가]를 누르거나 위 색을 드래그해 배색 시안을 구성하세요.</div>`;
+    return;
+  }
+
+  state.recolorSets.forEach((setObj, sIdx) => {
+    const card = document.createElement("div");
+    card.className = "recolor-set-card" + (sIdx === state.activeRecolorSetIdx ? " active" : "");
+    card.dataset.dropKind = "card";
+    card.dataset.setIdx = String(sIdx);
+    card.addEventListener("click", () => {
+      if (state._justFinishedDrag) return;
+      state.activeRecolorSetIdx = sIdx;
+      state.livePreviewIdx = sIdx;
+      renderRecolorSetsBoard();
+      renderRecolorRatioBar();
+      renderPaletteLivePreview();
+    });
+
+    const head = document.createElement("div");
+    head.className = "recolor-set-card-head";
+    const k = setObj.colors.length;
+    const ratios = getRatiosForK(k);
+    const ratioSummary = k >= 2 ? ratios.join(":") : k === 1 ? "단색" : "비어있음";
+    head.innerHTML = `
+      <span class="recolor-set-title">cw-${sIdx + 1} <small style="font-weight:400;color:#94a3b8;">(${k}색 · ${ratioSummary})</small></span>
+      <button type="button" class="recolor-set-del" title="이 시안 삭제">&times;</button>
+    `;
+    head.querySelector(".recolor-set-del").addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.recolorSets.splice(sIdx, 1);
+      if (state.activeRecolorSetIdx >= state.recolorSets.length) {
+        state.activeRecolorSetIdx = Math.max(0, state.recolorSets.length - 1);
+      }
+      renderTargetColors();
+      scheduleSaveSettings();
+    });
+    card.appendChild(head);
+
+    const slotsRow = document.createElement("div");
+    slotsRow.className = "recolor-set-slots";
+
+    setObj.colors.forEach((hex, slotIdx) => {
+      const roleLabel = _roleNameForSlot(slotIdx, k);
+      const isLockedMain = slotIdx === 0 && state.recolorLockMain;
+      const chip = document.createElement("div");
+      chip.className = "set-slot-chip drop-slot" + (isLockedMain ? " slot-main-locked" : "");
+      chip.dataset.dropKind = "slot";
+      chip.dataset.setIdx = String(sIdx);
+      chip.dataset.slotIdx = String(slotIdx);
+      chip.title = `${roleLabel} ${hex} — 클릭해 수정, 다른 자리로 드래그해 스왑`;
+      chip.innerHTML = `
+        <span class="swatch-dot" style="background:${hex}"></span>
+        <span class="set-slot-role">${isLockedMain ? "메인🔒" : roleLabel}</span>
+        <span>${hex}</span>
+        ${isLockedMain ? "" : '<button type="button" class="set-slot-x" title="이 색 제거">&times;</button>'}
+      `;
+
+      chip.addEventListener("pointerdown", (e) => {
+        _startPointerColorDrag(e, chip, { source: "slot", setIdx: sIdx, slotIdx, hex });
+      });
+
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state._justFinishedDrag) return;
+        state.activeRecolorSetIdx = sIdx;
+        state.livePreviewIdx = sIdx;
+        if (!colorPicker) return;
+        state.colorPickerContext = isLockedMain
+          ? { type: "main" }
+          : { type: "slot", setIdx: sIdx, slotIdx };
+        colorPicker.open(hex, 0);
+      });
+
+      const delBtn = chip.querySelector(".set-slot-x");
+      if (delBtn) {
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setObj.colors.splice(slotIdx, 1);
+          renderTargetColors();
+          scheduleSaveSettings();
+        });
+      }
+      slotsRow.appendChild(chip);
+    });
+
+    if (k < 5) {
+      const addSlot = document.createElement("button");
+      addSlot.type = "button";
+      addSlot.className = "set-slot-add drop-slot";
+      addSlot.dataset.dropKind = "addSlot";
+      addSlot.dataset.setIdx = String(sIdx);
+      addSlot.title = "위 팔레트 색을 여기로 드래그하거나 클릭해 색 추가";
+      addSlot.textContent = k === 0 ? "+ 메인 드롭/클릭" : "+ 서브 드롭/클릭";
+      addSlot.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state._justFinishedDrag) return;
+        state.activeRecolorSetIdx = sIdx;
+        state.livePreviewIdx = sIdx;
+        if (!colorPicker) return;
+        state.colorPickerContext = { type: "addSlot", setIdx: sIdx };
+        colorPicker.open(null, null);
+      });
+      slotsRow.appendChild(addSlot);
+    }
+
+    card.appendChild(slotsRow);
+    els.recolorSetsList.appendChild(card);
+  });
+}
+
+function renderRecolorRatioBar() {
+  if (!els.recolorConfigBox || !els.recolorRatioBar) return;
+  const isRecolor = state.paletteMode === "recolor";
+  els.recolorConfigBox.classList.toggle("hidden", !isRecolor);
+  if (!isRecolor) return;
+
+  renderRecolorSetsBoard();
+
+  const activeSet = state.recolorSets[state.activeRecolorSetIdx] || state.recolorSets[0];
+  const cols = activeSet ? activeSet.colors : [];
+  const k = cols.length;
+
+  // Update golden preset label for K=2 vs K>=3
+  const goldenBtn = els.recolorPresetBtns?.querySelector('[data-ratio-preset="golden"]');
+  const heroBtn = els.recolorPresetBtns?.querySelector('[data-ratio-preset="hero"]');
+  if (goldenBtn) goldenBtn.textContent = k === 2 ? "70:30" : k === 3 ? "60:30:10" : "황금비";
+  if (heroBtn) heroBtn.textContent = k === 2 ? "75:25" : k === 3 ? "70:20:10" : "메인강조";
+
+  els.recolorRatioBar.innerHTML = "";
+  if (els.recolorMappingHints) els.recolorMappingHints.innerHTML = "";
+
+  if (k < 2) {
+    els.recolorRatioBar.innerHTML = `<div style="width:100%;display:flex;align-items:center;justify-content:center;font-size:10.5px;color:#94a3b8;">선택된 시안에 2색 이상 배치하면 비율을 조절할 수 있습니다.</div>`;
+    return;
+  }
+
+  const ratios = getRatiosForK(k);
+  let cumPct = 0;
+  for (let i = 0; i < k; i++) {
+    const pct = ratios[i];
+    const hex = cols[i] || "#888888";
+    const roleName = _roleNameForSlot(i, k);
+    const seg = document.createElement("div");
+    seg.className = "ratio-seg";
+    seg.style.width = `${pct}%`;
+    seg.style.background = hex;
+    seg.style.color = _contrastTextColor(hex);
+    seg.title = `${roleName} ${hex} (${pct}%)`;
+    seg.textContent = pct >= 14 ? `${roleName} ${pct}%` : `${pct}%`;
+    els.recolorRatioBar.appendChild(seg);
+
+    cumPct += pct;
+    if (i < k - 1) {
+      const handle = document.createElement("div");
+      handle.className = "ratio-handle";
+      handle.style.left = `${cumPct}%`;
+      handle.title = "좌우로 드래그해 비율 조절";
+      const leftIdx = i;
+      const rightIdx = i + 1;
+      handle.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        handle.classList.add("dragging");
+        const barRect = els.recolorRatioBar.getBoundingClientRect();
+        const startX = e.clientX;
+        const curArr = getRatiosForK(k);
+        const startLeft = curArr[leftIdx];
+        const startRight = curArr[rightIdx];
+        const pairTotal = startLeft + startRight;
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const deltaPct = Math.round((dx / Math.max(40, barRect.width)) * 100);
+          const newLeft = Math.max(5, Math.min(pairTotal - 5, startLeft + deltaPct));
+          const newRight = pairTotal - newLeft;
+          const targetArr = getRatiosForK(k);
+          if (newLeft !== targetArr[leftIdx]) {
+            targetArr[leftIdx] = newLeft;
+            targetArr[rightIdx] = newRight;
+            renderRecolorRatioBar();
+            scheduleLivePreview();
+          }
+        };
+        const onUp = () => {
+          handle.classList.remove("dragging");
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          scheduleSaveSettings();
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+      els.recolorRatioBar.appendChild(handle);
+    }
+  }
+
+  // Render source cluster -> target color mapping hints
+  if (els.recolorMappingHints) {
+    const clusters = getOrComputeOrigRecolorClusters(k, els.chkPreserveLightGround.checked);
+    const mapOff = activeSet.mappingOffset || 0;
+    for (let i = 0; i < k; i++) {
+      const dstHex = cols[i] || "#888888";
+      const pct = ratios[i];
+      const pill = document.createElement("span");
+      pill.className = "mapping-pill";
+      if (clusters && clusters.length === k) {
+        const srcC = clusters[(i + mapOff) % k];
+        const [sr, sg, sb] = _oklchToSrgbGamut(srcC.L, Math.sqrt(srcC.a * srcC.a + srcC.b * srcC.b), Math.atan2(srcC.b, srcC.a));
+        const srcHex = _rgb01ToHex(sr, sg, sb);
+        pill.innerHTML = `<span class="mapping-dot" style="background:${srcHex}" title="원본 추출 영역"></span>→<span class="mapping-dot" style="background:${dstHex}"></span><span>${pct}%</span>`;
+      } else {
+        pill.innerHTML = `<span class="mapping-dot" style="background:${dstHex}"></span><span>${_roleNameForSlot(i, k)} ${pct}%</span>`;
+      }
+      els.recolorMappingHints.appendChild(pill);
+    }
+  }
+}
+
+function renderTargetColors() {
+  const list = state.targetColors;
+  const isRecolor = state.paletteMode === "recolor";
+  els.targetColorList.innerHTML = "";
+  els.btnClearColors.classList.toggle("hidden", list.length === 0 && state.recolorSets.length === 0);
+
+  if (els.paletteModeToggle) {
+    els.paletteModeToggle.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.paletteMode === state.paletteMode);
+    });
+  }
+
+  if (isRecolor) {
+    ensureInitialRecolorSets();
+  }
+
+  const validVariants = isRecolor ? buildRecolorVariants() : [];
+  const hasAnyPaletteWork = isRecolor ? validVariants.length > 0 || list.length > 0 : list.length > 0;
+  if (els.paletteIntensityBox) {
+    els.paletteIntensityBox.classList.toggle("hidden", !hasAnyPaletteWork);
+  }
+
+  if (!isRecolor && list.length > 0) {
     els.countInput.value = String(list.length);
     els.countInput.readOnly = true;
+    els.countLockBadge.textContent = "색상 연동";
+    els.countLockBadge.classList.remove("hidden");
+  } else if (isRecolor && validVariants.length > 0) {
+    els.countInput.value = String(validVariants.length);
+    els.countInput.readOnly = true;
+    els.countLockBadge.textContent = "시안 연동";
     els.countLockBadge.classList.remove("hidden");
   } else {
     els.countInput.readOnly = false;
     els.countLockBadge.classList.add("hidden");
-    els.targetColorList.innerHTML = `<span class="placeholder">주 색상을 선택하면 선택한 개수만큼 컬러웨이가 생성됩니다.</span>`;
-    syncColorSourceMutex();
-    renderPaletteLivePreview();
-    return;
   }
 
-  list.forEach((hex, idx) => {
-    const chip = document.createElement("div");
-    chip.className = "color-chip";
-    chip.title = `cw-${idx + 1}: ${hex} (클릭해 수정)`;
-    chip.innerHTML = `
-      <span class="swatch-dot" style="background:${hex}"></span>
-      <span>cw-${idx + 1} ${hex}</span>
-      <button type="button" class="chip-x" title="삭제">&times;</button>
-    `;
-    chip.addEventListener("click", () => {
-      if (colorPicker) colorPicker.open(hex, idx);
+  if (list.length === 0) {
+    els.targetColorList.innerHTML = isRecolor
+      ? `<span class="placeholder">색상 피커로 후보 색들을 먼저 추가한 뒤, 아래 메인·시안 카드로 드래그해 배치하세요.</span>`
+      : `<span class="placeholder">주 색상을 선택하면 선택한 개수만큼 컬러웨이가 생성됩니다.</span>`;
+  } else {
+    list.forEach((hex, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "color-chip" + (isRecolor ? " is-draggable" : "");
+      if (isRecolor) {
+        chip.title = `${hex} — 아래 메인·서브 자리로 드래그해서 배치 (클릭해 색 수정)`;
+        chip.innerHTML = `
+          <span class="chip-grip">⠿</span>
+          <span class="swatch-dot" style="background:${hex}"></span>
+          <span>${hex}</span>
+          <button type="button" class="chip-x" title="보관함에서 삭제">&times;</button>
+        `;
+        chip.addEventListener("pointerdown", (e) => {
+          _startPointerColorDrag(e, chip, { source: "pool", hex });
+        });
+      } else {
+        chip.title = `cw-${idx + 1}: ${hex} (클릭해 수정)`;
+        chip.innerHTML = `
+          <span class="swatch-dot" style="background:${hex}"></span>
+          <span>cw-${idx + 1} ${hex}</span>
+          <button type="button" class="chip-x" title="삭제">&times;</button>
+        `;
+      }
+      chip.addEventListener("click", () => {
+        if (state._justFinishedDrag) return;
+        state.colorPickerContext = null;
+        if (colorPicker) colorPicker.open(hex, idx);
+      });
+      chip.querySelector(".chip-x").addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.targetColors.splice(idx, 1);
+        renderTargetColors();
+        scheduleSaveSettings();
+      });
+      els.targetColorList.appendChild(chip);
     });
-    chip.querySelector(".chip-x").addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.targetColors.splice(idx, 1);
-      renderTargetColors();
-      scheduleSaveSettings();
-    });
-    els.targetColorList.appendChild(chip);
-  });
+  }
+
+  if (isRecolor) {
+    if (state.activeRecolorSetIdx >= state.recolorSets.length) {
+      state.activeRecolorSetIdx = Math.max(0, state.recolorSets.length - 1);
+    }
+    state.livePreviewIdx = state.activeRecolorSetIdx;
+  } else if (state.livePreviewIdx >= list.length) {
+    state.livePreviewIdx = Math.max(0, list.length - 1);
+  }
+
   syncColorSourceMutex();
+  renderRecolorRatioBar();
   updateIntensityDisplay();
   renderPaletteLivePreview();
 }
@@ -973,9 +1611,11 @@ function _rgbToHsv(r, g, b) {
 }
 
 function loadOrigThumbForLivePreview(url) {
+  state.origRecolorClustersCache = null;
   if (!url) {
     state.origLiveImageData = null;
     state.origDominantRgb = null;
+    renderRecolorRatioBar();
     renderPaletteLivePreview();
     return;
   }
@@ -994,27 +1634,158 @@ function loadOrigThumbForLivePreview(url) {
     const imgData = ctx.getImageData(0, 0, w, h);
     state.origLiveImageData = imgData;
 
-    // Extract dominant chromatic cluster (identical 12-bin hue logic to Rust)
+    // Extract dominant chromatic cluster (identical 12-bin hue logic + pastel fallback to Rust)
     const binW = new Float64Array(12), binR = new Float64Array(12), binG = new Float64Array(12), binB = new Float64Array(12);
+    const pasW = new Float64Array(12), pasR = new Float64Array(12), pasG = new Float64Array(12), pasB = new Float64Array(12);
     const d = imgData.data;
     for (let i = 0; i < d.length; i += 4) {
       const rf = d[i] / 255, gf = d[i + 1] / 255, bf = d[i + 2] / 255;
       const [hh, s, v] = _rgbToHsv(rf, gf, bf);
+      const idx = Math.min(11, Math.floor(hh * 12));
+      if (s >= 0.06 && v >= 0.06 && v <= 0.98) {
+        const pw = s * (0.35 + 0.65 * v);
+        pasW[idx] += pw; pasR[idx] += rf * pw; pasG[idx] += gf * pw; pasB[idx] += bf * pw;
+      }
       if (v >= 0.72 && s <= 0.34) continue;
       if (s >= 0.16 && v >= 0.06 && v <= 0.95) {
-        const idx = Math.min(11, Math.floor(hh * 12));
         const wt = s * (0.35 + 0.65 * v);
         binW[idx] += wt; binR[idx] += rf * wt; binG[idx] += gf * wt; binB[idx] += bf * wt;
       }
     }
-    let best = -1, bestW = 1.0;
+    const totalPixels = w * h;
+    const minPrimaryW = Math.max(1.0, totalPixels * 0.015);
+    let best = -1, bestW = minPrimaryW;
     for (let i = 0; i < 12; i++) {
-      if (binW[i] > bestW) { bestW = binW[i]; best = i; }
+      if (binW[i] >= bestW) { bestW = binW[i]; best = i; }
     }
-    state.origDominantRgb = best >= 0 ? [binR[best] / bestW, binG[best] / bestW, binB[best] / bestW] : [0.6, 0.4, 0.35];
+    if (best >= 0) {
+      state.origDominantRgb = [binR[best] / bestW, binG[best] / bestW, binB[best] / bestW];
+    } else {
+      // Pastel fallback (e.g. light mint/sky-blue/baby-pink fabrics)
+      let pBest = -1, pBestW = 0.5;
+      for (let i = 0; i < 12; i++) {
+        if (pasW[i] > pBestW) { pBestW = pasW[i]; pBest = i; }
+      }
+      state.origDominantRgb = pBest >= 0 ? [pasR[pBest] / pBestW, pasG[pBest] / pBestW, pasB[pBest] / pBestW] : [0.6, 0.4, 0.35];
+    }
+    state.origRecolorClustersCache = null;
+    renderRecolorRatioBar();
     renderPaletteLivePreview();
   };
   img.src = url;
+}
+
+// Deterministic Oklab K-Means++ clustering (matches Rust extract_recolor_clusters_native 1:1)
+function getOrComputeOrigRecolorClusters(k, preserveBg) {
+  if (!state.origLiveImageData || k < 2) return null;
+  const cache = state.origRecolorClustersCache;
+  if (cache && cache.k === k && cache.preserveBg === preserveBg) {
+    return cache.clusters;
+  }
+  const src = state.origLiveImageData;
+  const d = src.data;
+  const totalPx = src.width * src.height;
+  // Subsample stride so clustering stays < 5ms
+  const stride = Math.max(1, Math.floor(totalPx / 8000));
+  let pts = [];
+  for (let idx = 0; idx < totalPx; idx += stride) {
+    const i = idx * 4;
+    const [L, a, b] = _rgbToOklab(d[i] / 255, d[i + 1] / 255, d[i + 2] / 255);
+    const C = Math.sqrt(a * a + b * b);
+    if (preserveBg && L >= 0.84 && C <= 0.045) continue;
+    pts.push([L, a, b]);
+  }
+  if (pts.length < Math.max(30, totalPx / stride * 0.1)) {
+    pts = [];
+    for (let idx = 0; idx < totalPx; idx += stride) {
+      const i = idx * 4;
+      pts.push(_rgbToOklab(d[i] / 255, d[i + 1] / 255, d[i + 2] / 255));
+    }
+  }
+  if (!pts.length) return null;
+
+  // 64-cell deterministic histogram (4x4x4 in Oklab) for deterministic farthest-point seeding
+  const cellCnt = new Int32Array(64);
+  const cellL = new Float64Array(64), cellA = new Float64Array(64), cellB = new Float64Array(64);
+  for (let i = 0; i < pts.length; i++) {
+    const [L, a, b] = pts[i];
+    const li = Math.max(0, Math.min(3, Math.floor(L * 4)));
+    const ai = Math.max(0, Math.min(3, Math.floor((a + 0.28) / 0.56 * 4)));
+    const bi = Math.max(0, Math.min(3, Math.floor((b + 0.28) / 0.56 * 4)));
+    const ci = (li << 4) | (ai << 2) | bi;
+    cellCnt[ci]++; cellL[ci] += L; cellA[ci] += a; cellB[ci] += b;
+  }
+  const minCell = Math.max(2, Math.floor(pts.length * 0.004));
+  const cands = [];
+  for (let c = 0; c < 64; c++) {
+    if (cellCnt[c] >= minCell) {
+      cands.push({ cnt: cellCnt[c], L: cellL[c] / cellCnt[c], a: cellA[c] / cellCnt[c], b: cellB[c] / cellCnt[c] });
+    }
+  }
+  cands.sort((x, y) => y.cnt - x.cnt);
+
+  const centers = [];
+  if (cands.length > 0) {
+    centers.push([cands[0].L, cands[0].a, cands[0].b]);
+    while (centers.length < k && centers.length < cands.length) {
+      let bestCand = null, bestDist = -1;
+      for (const cd of cands) {
+        let minD = Infinity;
+        for (const ct of centers) {
+          const d2 = 0.55 * (cd.L - ct[0]) ** 2 + 2.4 * ((cd.a - ct[1]) ** 2 + (cd.b - ct[2]) ** 2);
+          if (d2 < minD) minD = d2;
+        }
+        const ch = Math.sqrt(cd.a * cd.a + cd.b * cd.b);
+        const score = minD * Math.pow(cd.cnt, 0.18) * (1.0 + 3.5 * ch);
+        if (score > bestDist) { bestDist = score; bestCand = cd; }
+      }
+      if (!bestCand) break;
+      centers.push([bestCand.L, bestCand.a, bestCand.b]);
+    }
+  }
+  while (centers.length < k) {
+    const base = centers[0] || [0.55, 0, 0];
+    const off = (centers.length % 2 === 1 ? 0.14 : -0.14) * Math.ceil(centers.length / 2);
+    centers.push([Math.max(0.08, Math.min(0.92, base[0] + off)), base[1] * 0.7, base[2] * 0.7]);
+  }
+
+  // 10 iterations of Oklab K-Means
+  const cnt = new Int32Array(k);
+  const sumL = new Float64Array(k), sumA = new Float64Array(k), sumB = new Float64Array(k);
+  for (let iter = 0; iter < 10; iter++) {
+    cnt.fill(0); sumL.fill(0); sumA.fill(0); sumB.fill(0);
+    for (let i = 0; i < pts.length; i++) {
+      const [L, a, b] = pts[i];
+      let bestJ = 0, bestD = Infinity;
+      for (let j = 0; j < k; j++) {
+        const d2 = 0.55 * (L - centers[j][0]) ** 2 + 2.2 * ((a - centers[j][1]) ** 2 + (b - centers[j][2]) ** 2);
+        if (d2 < bestD) { bestD = d2; bestJ = j; }
+      }
+      cnt[bestJ]++; sumL[bestJ] += L; sumA[bestJ] += a; sumB[bestJ] += b;
+    }
+    for (let j = 0; j < k; j++) {
+      if (cnt[j] > 0) {
+        centers[j][0] = sumL[j] / cnt[j];
+        centers[j][1] = sumA[j] / cnt[j];
+        centers[j][2] = sumB[j] / cnt[j];
+      }
+    }
+  }
+
+  const clusters = [];
+  for (let j = 0; j < k; j++) {
+    clusters.push({
+      L: centers[j][0],
+      a: centers[j][1],
+      b: centers[j][2],
+      C: Math.sqrt(centers[j][1] ** 2 + centers[j][2] ** 2),
+      share: cnt[j] / pts.length,
+    });
+  }
+  // Sort largest area first
+  clusters.sort((x, y) => y.share - x.share);
+  state.origRecolorClustersCache = { k, preserveBg, clusters };
+  return clusters;
 }
 
 function updateIntensityDisplay() {
@@ -1038,33 +1809,150 @@ function scheduleLivePreview() {
   });
 }
 
-function renderPaletteLivePreview() {
-  if (!els.paletteLivePreviewWrap || !els.paletteLiveCanvas) return;
-  const list = state.targetColors;
-  if (!list.length || !state.origLiveImageData || !state.origDominantRgb) {
+function renderRecolorLivePreview() {
+  const variants = buildRecolorVariants();
+  if (!variants.length || !state.origLiveImageData) {
     els.paletteLivePreviewWrap.classList.add("hidden");
     return;
   }
   els.paletteLivePreviewWrap.classList.remove("hidden");
+  if (state.livePreviewIdx >= variants.length) {
+    state.livePreviewIdx = Math.max(0, variants.length - 1);
+  }
 
-  // Render cw tabs
+  // Render variant tabs with multi-color dots
   els.livePreviewTabs.innerHTML = "";
-  list.forEach((hex, idx) => {
+  variants.forEach((v, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "live-tab-btn" + (idx === state.livePreviewIdx ? " active" : "");
-    btn.innerHTML = `<span class="live-tab-dot" style="background:${hex}"></span>cw-${idx + 1}`;
+    const dots = v.colors.map((h) => `<span class="live-tab-dot" style="background:${h}"></span>`).join("");
+    btn.innerHTML = `<span class="live-tab-dots">${dots}</span>cw-${idx + 1}`;
     btn.addEventListener("click", () => {
+      state.activeRecolorSetIdx = idx;
       state.livePreviewIdx = idx;
+      renderRecolorRatioBar();
       renderPaletteLivePreview();
     });
     els.livePreviewTabs.appendChild(btn);
   });
 
-  const targetHex = list[state.livePreviewIdx] || list[0];
-  const intensity = Math.max(0.3, Math.min(2.0, state.colorIntensity / 100));
+  const activeVar = variants[state.livePreviewIdx] || variants[0];
+  const k = activeVar.colors.length;
   const preserveBg = els.chkPreserveLightGround.checked;
+  const intensity = Math.max(0.3, Math.min(2.0, state.colorIntensity / 100));
 
+  if (els.livePreviewSubinfo) {
+    els.livePreviewSubinfo.classList.remove("hidden");
+    const descParts = activeVar.colors.map((hex, i) => {
+      const role = i === 0 ? "메인" : i === k - 1 && k >= 3 ? "포인트" : `서브${k >= 4 ? i : ""}`;
+      return `<span class="mapping-pill"><span class="mapping-dot" style="background:${hex}"></span>${role} ${activeVar.ratios[i] || 0}%</span>`;
+    });
+    els.livePreviewSubinfo.innerHTML = descParts.join("");
+  }
+
+  // Fallback to single-color preview if K == 1
+  if (k < 2) {
+    renderSingleTargetLiveCanvas(activeVar.colors[0], intensity, preserveBg);
+    return;
+  }
+
+  const clusters = getOrComputeOrigRecolorClusters(k, preserveBg);
+  if (!clusters || clusters.length < k) return;
+
+  const mapOff = activeVar.mapping_offset || 0;
+  const rAvg = 1.0 / k;
+  const iScale = intensity <= 1.0 ? intensity : 1.0 + 0.85 * (intensity - 1.0);
+  const lStrength = intensity <= 1.0 ? 0.50 + 0.50 * intensity : 1.0;
+
+  let sepSum = 0, sepCnt = 0;
+  for (let i = 0; i < k; i++) {
+    for (let j = i + 1; j < k; j++) {
+      const c1 = clusters[i], c2 = clusters[j];
+      sepSum += Math.sqrt(0.55 * (c1.L - c2.L) ** 2 + 2.2 * ((c1.a - c2.a) ** 2 + (c1.b - c2.b) ** 2));
+      sepCnt++;
+    }
+  }
+  const avgSep = sepCnt > 0 ? sepSum / sepCnt : 0.20;
+  const baseSigma = Math.max(0.042, Math.min(0.095, avgSep * 0.36));
+
+  const slots = [];
+  for (let i = 0; i < k; i++) {
+    const sc = clusters[(i + mapOff) % k];
+    const [tL, ta, tb] = _rgbToOklab(..._hexToRgb01(activeVar.colors[i]));
+    const tC = Math.sqrt(ta * ta + tb * tb);
+    const tH = Math.atan2(tb, ta);
+    const rK = Math.max(0.05, (activeVar.ratios[i] || 10) / 100);
+    const ratioRel = Math.max(0.18, Math.min(2.8, rK / rAvg));
+    const sigma = baseSigma * (0.76 + 0.38 * Math.sqrt(ratioRel));
+    const inv2Sig2 = 1.0 / (2.0 * sigma * sigma);
+    const prior = Math.pow(ratioRel, 0.72);
+    slots.push({
+      sL: sc.L, sa: sc.a, sb: sc.b, sC: Math.max(0.04, sc.C),
+      tL, tC, cosH: Math.cos(tH), sinH: Math.sin(tH),
+      inv2Sig2, prior,
+    });
+  }
+
+  const src = state.origLiveImageData;
+  const w = src.width, h = src.height;
+  const canvas = els.paletteLiveCanvas;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  const out = ctx.createImageData(w, h);
+  const sArr = src.data, oArr = out.data;
+
+  for (let i = 0; i < sArr.length; i += 4) {
+    const [L, a, b] = _rgbToOklab(sArr[i] / 255, sArr[i + 1] / 255, sArr[i + 2] / 255);
+    const C = Math.sqrt(a * a + b * b);
+
+    let wSum = 0, accL = 0, accA = 0, accB = 0;
+    for (let j = 0; j < k; j++) {
+      const sl = slots[j];
+      const dL = L - sl.sL, da = a - sl.sa, db = b - sl.sb;
+      const d2 = 0.55 * dL * dL + 2.2 * (da * da + db * db);
+      const wj = sl.prior * Math.exp(-d2 * sl.inv2Sig2) + 1e-12;
+
+      const baseOutL = Math.max(0.03, Math.min(0.97, sl.tL + dL * 0.72));
+      const outLj = L + (baseOutL - L) * lStrength;
+      const lumEnv = 1.0 - Math.max(0, Math.min(0.55, Math.abs(outLj - sl.tL) * 1.15));
+      const cMod = 0.78 + 0.22 * Math.max(0, Math.min(1.4, C / sl.sC));
+      const outCj = Math.max(0, Math.min(0.37, sl.tC * lumEnv * cMod * iScale));
+
+      wSum += wj;
+      accL += wj * outLj;
+      accA += wj * (outCj * sl.cosH);
+      accB += wj * (outCj * sl.sinH);
+    }
+
+    let mixL = accL / wSum;
+    let mixA = accA / wSum;
+    let mixB = accB / wSum;
+
+    if (preserveBg) {
+      const bgL = Math.max(0, Math.min(1, (L - 0.78) / 0.14));
+      const bgC = Math.max(0, Math.min(1, (0.08 - C) / 0.05));
+      const bgMask = bgL * bgC;
+      mixL = mixL * (1 - bgMask) + L * bgMask;
+      mixA = mixA * (1 - bgMask) + a * bgMask;
+      mixB = mixB * (1 - bgMask) + b * bgMask;
+    }
+
+    const mixC = Math.sqrt(mixA * mixA + mixB * mixB);
+    const mixH = Math.atan2(mixB, mixA);
+    const [or, og, ob] = _oklchToSrgbGamut(mixL, mixC, mixH);
+    oArr[i] = Math.round(or * 255);
+    oArr[i + 1] = Math.round(og * 255);
+    oArr[i + 2] = Math.round(ob * 255);
+    oArr[i + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+}
+
+function renderSingleTargetLiveCanvas(targetHex, intensity, preserveBg) {
   const [sL, sa, sb] = _rgbToOklab(...state.origDominantRgb);
   const sC = Math.sqrt(sa * sa + sb * sb);
   const sH = Math.atan2(sb, sa);
@@ -1125,20 +2013,112 @@ function renderPaletteLivePreview() {
   ctx.putImageData(out, 0, 0);
 }
 
+function renderPaletteLivePreview() {
+  if (!els.paletteLivePreviewWrap || !els.paletteLiveCanvas) return;
+  if (!state.origLiveImageData) {
+    els.paletteLivePreviewWrap.classList.add("hidden");
+    return;
+  }
+  if (state.paletteMode === "recolor") {
+    renderRecolorLivePreview();
+    return;
+  }
+  const list = state.targetColors;
+  if (!list.length || !state.origDominantRgb) {
+    els.paletteLivePreviewWrap.classList.add("hidden");
+    return;
+  }
+  els.paletteLivePreviewWrap.classList.remove("hidden");
+  if (els.livePreviewSubinfo) els.livePreviewSubinfo.classList.add("hidden");
+
+  // Render cw tabs (individual mode)
+  els.livePreviewTabs.innerHTML = "";
+  list.forEach((hex, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "live-tab-btn" + (idx === state.livePreviewIdx ? " active" : "");
+    btn.innerHTML = `<span class="live-tab-dot" style="background:${hex}"></span>cw-${idx + 1}`;
+    btn.addEventListener("click", () => {
+      state.livePreviewIdx = idx;
+      renderPaletteLivePreview();
+    });
+    els.livePreviewTabs.appendChild(btn);
+  });
+
+  const targetHex = list[state.livePreviewIdx] || list[0];
+  const intensity = Math.max(0.3, Math.min(2.0, state.colorIntensity / 100));
+  const preserveBg = els.chkPreserveLightGround.checked;
+  renderSingleTargetLiveCanvas(targetHex, intensity, preserveBg);
+}
+
 let colorPicker = null;
 function initColorPicker() {
   if (!window.StudioColorPicker) return;
   colorPicker = new window.StudioColorPicker({
     onAdd: (hex) => {
+      const ctx = state.colorPickerContext;
+      if (ctx && ctx.type === "addSlot") {
+        const s = state.recolorSets[ctx.setIdx];
+        if (s && s.colors.length < 5) {
+          s.colors.push(hex);
+          addColorToPoolIfMissing(hex);
+          if (s.colors.length === 1 && state.recolorLockMain) {
+            state.recolorMainColor = hex;
+            syncMainColorToSets();
+          }
+          renderTargetColors();
+          scheduleSaveSettings();
+        }
+        return;
+      }
+      if (ctx && ctx.type === "main") {
+        state.recolorMainColor = hex;
+        addColorToPoolIfMissing(hex);
+        syncMainColorToSets();
+        state.colorPickerContext = null;
+        renderTargetColors();
+        scheduleSaveSettings();
+        return;
+      }
       if (state.targetColors.length >= 12) {
         appendLog("[안내] 주 색상은 최대 12개까지 추가할 수 있습니다.");
         return;
       }
       state.targetColors.push(hex);
+      if (state.paletteMode === "recolor") {
+        if (!state.recolorMainColor) state.recolorMainColor = hex;
+        if (state.recolorSets.length === 0) {
+          state.recolorSets.push({ colors: [hex], mappingOffset: 0 });
+        }
+      }
       renderTargetColors();
       scheduleSaveSettings();
     },
     onUpdate: (idx, hex) => {
+      const ctx = state.colorPickerContext;
+      state.colorPickerContext = null;
+      if (ctx && ctx.type === "main") {
+        state.recolorMainColor = hex;
+        addColorToPoolIfMissing(hex);
+        syncMainColorToSets();
+        renderTargetColors();
+        scheduleSaveSettings();
+        return;
+      }
+      if (ctx && ctx.type === "slot") {
+        const s = state.recolorSets[ctx.setIdx];
+        if (s && ctx.slotIdx < s.colors.length) {
+          s.colors[ctx.slotIdx] = hex;
+          addColorToPoolIfMissing(hex);
+          if (ctx.slotIdx === 0 && state.recolorLockMain) {
+            state.recolorMainColor = hex;
+            syncMainColorToSets();
+          }
+          renderTargetColors();
+          scheduleSaveSettings();
+        }
+        return;
+      }
       state.targetColors[idx] = hex;
       renderTargetColors();
       scheduleSaveSettings();
@@ -1165,6 +2145,14 @@ async function startJob(customReq = null) {
   }
 
   const activeSource = getActiveColorSource();
+  const recolorVariants = activeSource === "palette" && state.paletteMode === "recolor" ? buildRecolorVariants() : [];
+  const isRecolorJob = recolorVariants.length > 0;
+  const effectiveCount = isRecolorJob
+    ? recolorVariants.length
+    : activeSource === "palette" && state.targetColors.length > 0
+    ? state.targetColors.length
+    : parseInt(els.countInput.value, 10) || 5;
+
   const req = customReq || {
     mode: state.mode,
     input_file: inputFile,
@@ -1173,10 +2161,12 @@ async function startJob(customReq = null) {
     profile: activeSource === "mood" ? els.profileSelect.value : "auto",
     market: activeSource === "mood" ? els.marketSelect.value : "",
     buyer: "",
-    count: state.targetColors.length > 0 ? state.targetColors.length : (parseInt(els.countInput.value, 10) || 5),
+    count: effectiveCount,
     extra_prompt: els.extraPrompt.value.trim(),
     reference_image_path: activeSource === "reference" ? state.referencePath : null,
     target_colors: activeSource === "palette" ? [...state.targetColors] : [],
+    palette_mode: activeSource === "palette" ? state.paletteMode : "individual",
+    recolor_variants: recolorVariants,
     color_intensity: state.colorIntensity,
     layer_mode: state.isLayeredInput ? state.layerMode : "",
     preserve_light_ground: els.chkPreserveLightGround.checked,
@@ -1607,7 +2597,19 @@ els.profileSelect.addEventListener("change", () => {
   syncColorSourceMutex();
   scheduleSaveSettings();
 });
-els.countInput.addEventListener("change", scheduleSaveSettings);
+els.countInput.addEventListener("input", () => {
+  if (state.paletteMode === "recolor" && state.targetColors.length >= 2) {
+    renderRecolorRatioBar();
+    scheduleLivePreview();
+  }
+});
+els.countInput.addEventListener("change", () => {
+  if (state.paletteMode === "recolor" && state.targetColors.length >= 2) {
+    renderRecolorRatioBar();
+    renderPaletteLivePreview();
+  }
+  scheduleSaveSettings();
+});
 els.modelSelect.addEventListener("change", scheduleSaveSettings);
 els.extraPrompt.addEventListener("input", scheduleSaveSettings);
 
@@ -1700,13 +2702,152 @@ window.addEventListener("paste", (e) => {
 });
 
 els.btnAddColor.addEventListener("click", () => {
+  state.colorPickerContext = null;
   if (colorPicker) colorPicker.open();
 });
 els.btnClearColors.addEventListener("click", () => {
   state.targetColors = [];
+  state.recolorSets = [];
+  state.recolorMainColor = "";
+  state.activeRecolorSetIdx = 0;
   renderTargetColors();
   scheduleSaveSettings();
 });
+
+if (els.paletteModeToggle) {
+  els.paletteModeToggle.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextMode = btn.dataset.paletteMode;
+      if (nextMode === state.paletteMode) return;
+      state.paletteMode = nextMode;
+      state.activeRecolorSetIdx = 0;
+      state.livePreviewIdx = 0;
+      renderTargetColors();
+      scheduleSaveSettings();
+    });
+  });
+}
+if (els.recolorMainDropSlot) {
+  els.recolorMainDropSlot.dataset.dropKind = "main";
+  els.recolorMainDropSlot.addEventListener("click", () => {
+    if (state._justFinishedDrag) return;
+    if (!colorPicker) return;
+    state.colorPickerContext = { type: "main" };
+    colorPicker.open(state.recolorMainColor || null, state.recolorMainColor ? 0 : null);
+  });
+}
+if (els.btnLockMainColor) {
+  els.btnLockMainColor.addEventListener("click", () => {
+    state.recolorLockMain = !state.recolorLockMain;
+    if (state.recolorLockMain) {
+      if (!state.recolorMainColor) {
+        state.recolorMainColor = state.recolorSets[0]?.colors[0] || state.targetColors[0] || "";
+      }
+      syncMainColorToSets();
+    }
+    renderTargetColors();
+    scheduleSaveSettings();
+  });
+}
+if (els.btnAddRecolorSet) {
+  els.btnAddRecolorSet.addEventListener("click", () => {
+    if (state.recolorSets.length >= 12) {
+      appendLog("[안내] 배색 시안은 최대 12개까지 추가할 수 있습니다.");
+      return;
+    }
+    const initCols = state.recolorLockMain && state.recolorMainColor ? [state.recolorMainColor] : [];
+    state.recolorSets.push({ colors: initCols, mappingOffset: 0 });
+    state.activeRecolorSetIdx = state.recolorSets.length - 1;
+    state.livePreviewIdx = state.activeRecolorSetIdx;
+    renderTargetColors();
+    scheduleSaveSettings();
+  });
+}
+if (els.btnAutoCrossSets) {
+  els.btnAutoCrossSets.addEventListener("click", () => {
+    const main = state.recolorMainColor || state.targetColors[0];
+    const subs = state.targetColors.filter((c) => !main || c.toUpperCase() !== main.toUpperCase());
+    if (!main || subs.length < 2) {
+      appendLog("[안내] 교차 조합을 만들려면 위 팔레트 보관함에 메인 외 서브 후보 색이 2개 이상 필요합니다.");
+      return;
+    }
+    const existingKeys = new Set(state.recolorSets.map((s) => s.colors.map((c) => c.toUpperCase()).join(",")));
+    const pairs = _combinations(subs, 2);
+    let added = 0;
+    for (const pair of pairs) {
+      if (state.recolorSets.length >= 12 || added >= 3) break;
+      const cols = [main, pair[0], pair[1]];
+      const key = cols.map((c) => c.toUpperCase()).join(",");
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        state.recolorSets.push({ colors: cols, mappingOffset: 0 });
+        added++;
+      }
+    }
+    if (added === 0) {
+      appendLog("[안내] 추가할 새로운 3색 교차 조합이 이미 모두 존재하거나 최대 12개에 도달했습니다.");
+    } else {
+      state.activeRecolorSetIdx = state.recolorSets.length - 1;
+      state.livePreviewIdx = state.activeRecolorSetIdx;
+      renderTargetColors();
+      scheduleSaveSettings();
+      appendLog(`[교차 조합] 새 3색 시안 ${added}개를 추가했습니다.`);
+    }
+  });
+}
+if (els.btnAutoRotateSet) {
+  els.btnAutoRotateSet.addEventListener("click", () => {
+    const base = state.recolorSets[state.activeRecolorSetIdx];
+    if (!base || base.colors.length < 2) {
+      appendLog("[안내] 역할 순환 시안을 만들려면 선택된 시안에 2색 이상 배치되어 있어야 합니다.");
+      return;
+    }
+    state.recolorLockMain = false;
+    const cols = [...base.colors];
+    const k = cols.length;
+    const existingKeys = new Set(state.recolorSets.map((s) => s.colors.map((c) => c.toUpperCase()).join(",")));
+    let added = 0;
+    for (let r = 1; r < k && state.recolorSets.length < 12; r++) {
+      const rot = [...cols.slice(r), ...cols.slice(0, r)];
+      const key = rot.map((c) => c.toUpperCase()).join(",");
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        state.recolorSets.push({ colors: rot, mappingOffset: base.mappingOffset || 0 });
+        added++;
+      }
+    }
+    renderTargetColors();
+    scheduleSaveSettings();
+    if (added > 0) {
+      appendLog(`[역할 순환] 메인/서브/포인트가 순환된 시안 ${added}개를 추가했습니다 (메인 고정 OFF 전환).`);
+    } else {
+      appendLog("[안내] 이미 모든 역할 순환 시안이 추가되어 있습니다.");
+    }
+  });
+}
+if (els.recolorPresetBtns) {
+  els.recolorPresetBtns.querySelectorAll("[data-ratio-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const activeSet = state.recolorSets[state.activeRecolorSetIdx] || state.recolorSets[0];
+      const k = activeSet ? activeSet.colors.length : 3;
+      if (k < 2) return;
+      state.recolorRatiosByK[k] = defaultRatiosForK(k, btn.dataset.ratioPreset);
+      renderRecolorRatioBar();
+      renderPaletteLivePreview();
+      scheduleSaveSettings();
+    });
+  });
+}
+if (els.btnShuffleMapping) {
+  els.btnShuffleMapping.addEventListener("click", () => {
+    const activeSet = state.recolorSets[state.activeRecolorSetIdx] || state.recolorSets[0];
+    if (!activeSet || activeSet.colors.length < 2) return;
+    activeSet.mappingOffset = ((activeSet.mappingOffset || 0) + 1) % activeSet.colors.length;
+    renderRecolorRatioBar();
+    renderPaletteLivePreview();
+    scheduleSaveSettings();
+  });
+}
 
 if (els.colorIntensitySlider) {
   els.colorIntensitySlider.addEventListener("input", () => {
@@ -1727,6 +2868,8 @@ if (els.btnResetIntensity) {
   });
 }
 els.chkPreserveLightGround.addEventListener("change", () => {
+  state.origRecolorClustersCache = null;
+  renderRecolorRatioBar();
   scheduleLivePreview();
 });
 

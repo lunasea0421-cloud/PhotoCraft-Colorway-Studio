@@ -116,9 +116,51 @@
               <button class="btn-link hidden" id="btnClearColors" type="button">전체 지우기</button>
             </div>
           </div>
+          <div class="segmented segmented-sm palette-mode-toggle" id="paletteModeToggle">
+            <button type="button" class="seg-btn active" data-palette-mode="individual">개별 컬러웨이 (1색=1장)</button>
+            <button type="button" class="seg-btn" data-palette-mode="recolor">통합 리컬러링 (한 디자인)</button>
+          </div>
           <div class="palette-box" id="targetColorList">
             <span class="placeholder">주 색상을 선택하면 선택한 개수만큼 컬러웨이가 생성됩니다.</span>
           </div>
+
+          <!-- Unified Recoloring Board (Drag & Drop Main + Variant Cards) -->
+          <div class="recolor-config-box hidden" id="recolorConfigBox">
+            <div class="recolor-main-row">
+              <div class="recolor-main-slot drop-slot" id="recolorMainDropSlot" title="위 팔레트 색을 여기로 드래그하거나 클릭해 메인 컬러 지정">
+                <span class="slot-tag">메인</span>
+                <span class="slot-color-view" id="recolorMainSlotView">색을 드래그/클릭</span>
+              </div>
+              <button type="button" class="lock-main-btn active" id="btnLockMainColor" title="메인 컬러를 모든 시안에 공통 고정합니다">
+                🔒 메인 고정 ON
+              </button>
+            </div>
+
+            <div class="recolor-sets-head">
+              <span class="recolor-label">배색 시안 <small>(위 색을 드래그해 배치 · 칩끼리 스왑)</small></span>
+              <div class="recolor-preset-btns">
+                <button type="button" class="mini-pill-btn mini-pill-accent" id="btnAddRecolorSet">+ 시안 추가</button>
+                <button type="button" class="mini-pill-btn" id="btnAutoCrossSets" title="팔레트 후보 색으로 새 3색 조합 시안을 추가합니다">↻ 교차 조합</button>
+                <button type="button" class="mini-pill-btn" id="btnAutoRotateSet" title="선택된 시안의 메인/서브/포인트 역할 순환 시안을 추가합니다">↻ 역할 순환</button>
+              </div>
+            </div>
+
+            <div class="recolor-sets-list" id="recolorSetsList"></div>
+
+            <div class="recolor-ratio-head">
+              <span class="recolor-label">색상 비율 <small>(경계선 드래그)</small></span>
+              <div class="recolor-preset-btns" id="recolorPresetBtns">
+                <button type="button" class="mini-pill-btn" data-ratio-preset="golden">60:30:10</button>
+                <button type="button" class="mini-pill-btn" data-ratio-preset="hero">70:20:10</button>
+                <button type="button" class="mini-pill-btn" data-ratio-preset="even">균등</button>
+                <button type="button" class="mini-pill-btn" id="btnShuffleMapping" title="원본 색상 영역에 매핑되는 위치를 순환합니다">↻ 영역 셔플</button>
+              </div>
+            </div>
+
+            <div class="ratio-bar" id="recolorRatioBar"></div>
+            <div class="recolor-mapping-hints" id="recolorMappingHints"></div>
+          </div>
+
           <div class="palette-intensity-box hidden" id="paletteIntensityBox">
             <div class="intensity-head">
               <span class="intensity-label">색상 적용 강도</span>
@@ -136,6 +178,7 @@
                 <span class="live-preview-title">실시간 색감 미리보기</span>
                 <div class="live-preview-tabs" id="livePreviewTabs"></div>
               </div>
+              <div class="live-preview-subinfo hidden" id="livePreviewSubinfo"></div>
               <canvas id="paletteLiveCanvas" class="live-preview-canvas"></canvas>
             </div>
           </div>
@@ -171,7 +214,7 @@
           </div>
           <div>
             <label for="countInput">생성 수량 (종) <span class="count-lock-badge hidden" id="countLockBadge">색상 연동</span></label>
-            <input id="countInput" class="control" type="number" min="1" max="10" value="5" />
+            <input id="countInput" class="control" type="number" min="1" max="12" value="5" />
           </div>
         </section>
 

@@ -1,6 +1,7 @@
 use crate::colorway_engine::{
     self, apply_preserve_light_ground, apply_reference_mood, build_lut_colorways_from_targets,
-    expand_colorways, to_adjustment_layer_steps, ColorwaySpec, PhotoCraftMcpClient,
+    build_recolor_colorways_from_variants, expand_colorways, to_adjustment_layer_steps,
+    ColorwaySpec, PhotoCraftMcpClient, RecolorVariantSpec,
 };
 use crate::presets::load_style_presets;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub struct RunJobRequest {
     pub reference_image_path: Option<String>,
     #[serde(default)]
     pub target_colors: Vec<String>,
+    #[serde(default)]
+    pub palette_mode: String, // "" | "individual" | "recolor"
+    #[serde(default)]
+    pub recolor_variants: Vec<RecolorVariantSpec>,
     #[serde(default = "default_color_intensity")]
     pub color_intensity: u32,
     #[serde(default)]
@@ -358,7 +363,51 @@ fn build_ai_prompt(req: &RunJobRequest, out_dir: &Path, workspace_root: &Path) -
             ));
         }
     }
-    if !req.target_colors.is_empty() {
+    let is_recolor = req.palette_mode == "recolor" && !req.recolor_variants.is_empty();
+    if is_recolor {
+        lines.push(format!(
+            "- 작업 방식: **통합 리컬러링** (각 색별 개별 컬러웨이를 만드는 것이 아니라, 아래 지정된 색상 조합을 **하나의 디자인 안에 비율대로 모두 배색**하여 총 {}종 시안을 제작)",
+            req.recolor_variants.len()
+        ));
+        for (vi, v) in req.recolor_variants.iter().enumerate() {
+            let k = v.colors.len();
+            let desc = v
+                .colors
+                .iter()
+                .enumerate()
+                .map(|(ci, hex)| {
+                    let role = if ci == 0 {
+                        "메인"
+                    } else if ci == k.saturating_sub(1) && k >= 3 {
+                        "포인트(가장 적게)"
+                    } else {
+                        "서브"
+                    };
+                    let pct = v.ratios.get(ci).copied().unwrap_or(0);
+                    format!("{} {} (약 {}%)", role, hex, pct)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("  - cw-{}: {}", vi + 1, desc));
+        }
+        if req.color_intensity != 100 {
+            let desc = if req.color_intensity <= 55 {
+                "매우 연하고 은은한 파스텔·뮤트 톤으로 채도를 크게 낮춰"
+            } else if req.color_intensity <= 85 {
+                "연하고 차분한 뮤트 톤으로 채도를 낮춰"
+            } else if req.color_intensity >= 165 {
+                "매우 비비드하고 선명한 고채도 발색으로"
+            } else if req.color_intensity >= 120 {
+                "비비드하고 선명하게 채도를 높여"
+            } else {
+                "원본 결을 살려 자연스럽게"
+            };
+            lines.push(format!(
+                "- 색상 적용 강도: {}% ({} 표현해 주세요)",
+                req.color_intensity, desc
+            ));
+        }
+    } else if !req.target_colors.is_empty() {
         let palette_desc = req
             .target_colors
             .iter()
@@ -716,6 +765,7 @@ async fn run_preset_direct(
 
     let has_explicit_profile = !req.profile.is_empty() && req.profile != "auto";
     let has_market = !req.market.trim().is_empty();
+    let is_recolor = req.palette_mode == "recolor" && !req.recolor_variants.is_empty();
     let has_targets = !req.target_colors.is_empty();
     let ref_path_opt = req
         .reference_image_path
@@ -725,7 +775,9 @@ async fn run_preset_direct(
         .map(PathBuf::from);
     let has_ref = ref_path_opt.as_ref().map(|p| p.is_file()).unwrap_or(false);
 
-    let desc = if has_targets {
+    let desc = if is_recolor {
+        format!("통합 리컬러링 {}종 (다중 Oklch 3D LUT)", req.recolor_variants.len())
+    } else if has_targets {
         format!("지정 주 색상 {}종 ({})", req.target_colors.len(), req.target_colors.join(", "))
     } else if has_ref {
         "레퍼런스 무드 자동 매칭".to_string()
@@ -737,7 +789,9 @@ async fn run_preset_direct(
         "프로파일: modern-muted (기본값)".to_string()
     };
 
-    let effective_count = if has_targets {
+    let effective_count = if is_recolor {
+        req.recolor_variants.len() as u32
+    } else if has_targets {
         req.target_colors.len() as u32
     } else {
         req.count.max(1)
@@ -788,7 +842,38 @@ async fn run_preset_direct(
     };
 
     // 2. Resolve colorways list
-    let mut colorways: Vec<ColorwaySpec> = if has_targets {
+    let mut colorways: Vec<ColorwaySpec> = if is_recolor {
+        let inp_clone = input_path.clone();
+        let vars_clone = req.recolor_variants.clone();
+        let preserve_bg = req.preserve_light_ground;
+        let intensity = req.color_intensity;
+
+        emit_event(
+            &app,
+            make_event(
+                "log",
+                Some("analyzing"),
+                format!("원본 다중 색상 클러스터(Oklab K-Means) 분석 및 통합 리컬러링 3D LUT 생성 중... (시안 {}종, 강도 {}%)", vars_clone.len(), intensity),
+                None,
+                None,
+            ),
+        );
+
+        let lut_res = tokio::task::spawn_blocking(move || {
+            build_recolor_colorways_from_variants(&vars_clone, &inp_clone, preserve_bg, intensity)
+        })
+        .await
+        .map_err(|e| format!("통합 리컬러링 3D LUT 생성 스레드 오류: {}", e))
+        .and_then(|r| r);
+
+        match lut_res {
+            Ok(list) => list,
+            Err(e) => {
+                emit_event(&app, make_event("error", Some("error"), e, None, None));
+                return;
+            }
+        }
+    } else if has_targets {
         let inp_clone = input_path.clone();
         let targets_clone = req.target_colors.clone();
         let preserve_bg = req.preserve_light_ground;
